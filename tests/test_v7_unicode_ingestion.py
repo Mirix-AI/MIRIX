@@ -8,6 +8,7 @@ from mirix.services import entity_resolver, frame_extractor, graph_memory_manage
 from mirix.services.frame_extractor import Frame, FrameResult
 from mirix.services.graph_memory_manager_v7 import (
     V7GraphManager,
+    anchor_canonical_key,
     frame_identity_for_source,
 )
 from mirix.services.lightrag_extractor import ExtractedEntity
@@ -20,7 +21,11 @@ from mirix.services.lightrag_extractor import ExtractedEntity
         ("星港", "location", True),
         ("分布式调度", "method", True),
         ("量子", "concept", True),
+        ("中文RAG检索", "concept", True),
+        ("向量RAG召回", "method", True),
+        ("eBPF追踪", "method", True),
         ("用户体验", "concept", True),
+        ("“用户体验”", "concept", True),
         ("Nova 云桥", "organization", True),
         ("Nova 雾港", "organization", True),
         ("助手", "person", False),
@@ -29,9 +34,15 @@ from mirix.services.lightrag_extractor import ExtractedEntity
         ("用户", "person", False),
         ("助理", "person", False),
         ("The User", "person", False),
+        ("“用户”", "person", False),
+        ("‘用戶’", "person", False),
+        ("「 助手 」", "organization", False),
+        ("『使用者』", "person", False),
         ("建议", "concept", False),
         ("方法", "method", False),
         ("合成概念" * 7, "concept", False),
+        ("RAG" + "合成概念" * 6, "concept", False),
+        ("中文RAG检索", "other", False),
         ("林", "person", False),
         ("松影", "other", False),
         ("！。", "object", False),
@@ -43,6 +54,8 @@ def test_anchor_admission_keeps_specific_compact_names(name, entity_type, admitt
     manager = V7GraphManager()
     candidates = manager._select_anchors([ExtractedEntity(name, entity_type, "")], max_anchors=8)
     assert bool(candidates) is admitted
+    if admitted:
+        assert candidates[0].name_lower == anchor_canonical_key(name)
 
 
 @pytest.mark.asyncio
@@ -58,11 +71,13 @@ async def test_unicode_frames_share_anchor_keys_after_entity_resolution(monkeypa
         ExtractedEntity("青岚7号", "object", ""),
         ExtractedEntity("白汀7号", "object", ""),
         ExtractedEntity("使用者", "person", ""),
+        ExtractedEntity("「助手」", "person", ""),
     ]
     extraction = FrameResult(
         entities=entities,
         frames=[
             Frame("协同", [("agent", "青岚7号"), ("companion", "白汀7号"), ("speaker", "使用者")]),
+            Frame("协同", [("agent", "青岚7号"), ("companion", "白汀7号"), ("speaker", "“用户”")]),
             Frame("协同", [("companion", "白汀7号"), ("agent", "青岚7号")]),
             Frame("自检", [("agent", "青岚7号"), ("theme", "青岚7号")]),
         ],

@@ -137,13 +137,18 @@ def anchor_canonical_key(name: str) -> str:
 _ROLE_NOISE_KEYS = {"user", "assistant", "assistant user", "s user", "assistant s"}
 # Keep new exclusions scoped to ingestion. Maintenance deletes matching old nodes.
 _INGEST_ROLE_NOISE_KEYS = _ROLE_NOISE_KEYS | {"用户", "用戶", "使用者", "助手", "助理"}
+_ROLE_QUOTE_PAIRS = {"“": "”", "‘": "’", "「": "」", "『": "』"}
 
 _PRED_COPULA = re.compile(r"^(is|are|was|were|be|been|being)\s+", re.I)
 
 
 def _ingest_anchor_key(clean_name: str) -> str:
     key = anchor_canonical_key(clean_name)
-    return "" if key in _INGEST_ROLE_NOISE_KEYS else key
+    role_key = key
+    if key and _ROLE_QUOTE_PAIRS.get(key[0]) == key[-1]:
+        # Ignore paired quotes only when checking for dialogue placeholders.
+        role_key = key[1:-1].strip()
+    return "" if role_key in _INGEST_ROLE_NOISE_KEYS else key
 
 
 def frame_identity(user_id: str, predicate: str, role_keys: list) -> str:
@@ -367,10 +372,11 @@ class V7GraphManager:
             return 0.0
         words = nl.split()
         letters = "".join(ch for ch in nl if ch.isalpha()) if len(words) == 1 and not nl.isascii() else ""
-        compact_uncased = len(letters) >= 2 and letters.lower() == letters.upper()
-        if len(nl) < 3 and not compact_uncased:
+        # Count uncased letters so compact names can include cased acronyms.
+        compact_with_uncased_letters = sum(1 for ch in letters if ch.lower() == ch.upper()) >= 2
+        if len(nl) < 3 and not compact_with_uncased_letters:
             return 0.0
-        compact_concept = compact_uncased and type_norm in _CONCEPT_TYPES
+        compact_concept = compact_with_uncased_letters and type_norm in _CONCEPT_TYPES
         # A whole unsegmented clause also looks like one word to split().
         if compact_concept and len(letters) > _MAX_COMPACT_CONCEPT_LETTERS:
             return 0.0
