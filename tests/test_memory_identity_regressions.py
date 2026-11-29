@@ -39,6 +39,70 @@ def test_anchor_key_keeps_ordinary_aliases():
     assert anchor_canonical_key("The Mobile Apps") == anchor_canonical_key("mobile app")
 
 
+@pytest.mark.parametrize(
+    ("name", "expected"),
+    [
+        ("The Mobile Apps", "app mobile"),
+        ("US Agencies", "agency us"),
+        ("O'Connor", "connor o"),
+        ("O’Connor", "connor o"),
+        ("10 by 20", "10 20 by |numbers:10|20"),
+        ("20 by 10", "10 20 by |numbers:20|10"),
+        ("-5 degrees", "-5 degree"),
+        ("1.2 dollars", "1.2 dollar"),
+        ("The price is €10", "is price €10"),
+        ("2025-01-02", "2025-01-02"),
+        ("A 10kg Box", "10kg box"),
+        ("Form I-601A", "-601a form i"),
+    ],
+)
+def test_existing_anchor_keys_keep_their_exact_spelling(name, expected):
+    assert anchor_canonical_key(name) == expected
+
+
+@pytest.mark.parametrize(
+    ("name", "expected"),
+    [
+        ("沈知遥", "沈知遥"),
+        ("林禾", "林禾"),
+        ("分布式调度", "分布式调度"),
+        ("  Nova\u3000云桥 ", "nova 云桥"),
+        ("青岚7号", "青岚7号"),
+        ("青岚７号", "青岚７号"),
+        ("Ｎｏｖａ 云桥", "ｎｏｖａ 云桥"),
+        ("José", "josé"),
+        ("Jose\u0301", "josé"),
+        ("ひかり", "ひかり"),
+        ("서울", "서울"),
+        ("甲|乙", "甲%7c乙"),
+        ("甲%7c乙", "甲%257c乙"),
+        ("\u0301！", ""),
+    ],
+)
+def test_anchor_key_keeps_unicode_name_content(name, expected):
+    assert anchor_canonical_key(name) == expected
+
+
+@pytest.mark.parametrize(
+    ("first", "second"),
+    [
+        ("青岚7号", "白汀7号"),
+        ("青岚7号", "青岚8号"),
+        ("青岚7号", "青岚７号"),
+        ("Nova 云桥", "Ｎｏｖａ 云桥"),
+        ("Nova 云桥", "Nova 雾港"),
+        ("北站 南站", "南站 北站"),
+        ("桥区2仓7", "桥区7仓2"),
+        ("温区-5号", "温区5号"),
+        ("José", "Jose"),
+        ("Maße", "Masse"),
+        ("甲|乙", "甲%7c乙"),
+    ],
+)
+def test_distinct_unicode_names_do_not_share_an_anchor_key(first, second):
+    assert anchor_canonical_key(first) != anchor_canonical_key(second)
+
+
 def test_same_numeric_fact_is_safe():
     assert _dedup_safe("The price is $1.25", "The listed price is $1.25")
 
@@ -59,6 +123,7 @@ def test_semantic_frames_with_different_literals_are_distinct():
 @pytest.mark.asyncio
 async def test_dream_cannot_merge_different_values_even_if_the_llm_approves(monkeypatch):
     from unittest.mock import AsyncMock
+
     from mirix.services import lightrag_extractor
     from mirix.services.graph_reconsolidator import _merge_anchor, _verify
 
