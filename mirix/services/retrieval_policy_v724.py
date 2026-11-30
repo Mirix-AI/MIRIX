@@ -10,9 +10,10 @@ from __future__ import annotations
 
 from dataclasses import replace
 from datetime import datetime, timezone
+from functools import partial
 from calendar import monthrange
 import re
-from typing import Any, Iterable, Sequence, TypeVar
+from typing import Any, Collection, Iterable, Sequence, TypeVar
 
 from mirix.services import retrieval_policy_v722 as _v722
 from mirix.services import retrieval_policy_v723 as _v723
@@ -86,6 +87,11 @@ _HAN_DIRECTIONS = {
     "由": "agent", "从": "source", "從": "source", "自": "source",
     "到": "location", "至": "location", "向": "recipient", "给": "recipient", "給": "recipient",
     "与": "companion", "與": "companion",
+}
+# Admit only common surface forms immediately after an exact seed.
+_SHORT_HAN_PREDICATES = {
+    "买": ("买了", "买过", "买什么", "买哪"),
+    "住": ("住在", "住过", "住哪"),
 }
 _HAN_PLANNED = {"计划", "計劃", "拟定", "擬定", "预定", "預定"}
 _HAN_DATE = re.compile(r"(?<!\d)(\d{4})年\s*(\d{1,2})月\s*(\d{1,2})[日号號]")
@@ -177,10 +183,14 @@ def canonical_predicate_tokens(predicate: str) -> set[str]:
     return {_EXTRA_FORM_TO_CANONICAL.get(token, token) for token in base}
 
 
-def predicate_match_score(query: str, predicate: str) -> float:
+def predicate_match_score(
+    query: str, predicate: str, *, short_predicates: Collection[str] = (),
+) -> float:
     if has_unicode_letters(predicate):
         name = normalized_text(predicate)
-        matched = len(name) >= 2 and literal_span(normalized_text(query), name) is not None
+        if len(name) == 1:
+            return 0.72 if name in short_predicates else 0.0
+        matched = literal_span(normalized_text(query), name) is not None
         return 0.72 if matched else 0.0
     plan = plan_query(query)
     if not plan.relations:
@@ -204,7 +214,8 @@ def exact_anchor_terms(query: str, *, spans: list[str] | None = None) -> list[st
     from mirix.services.graph_memory_manager_v7 import anchor_canonical_key
 
     terms = [anchor_canonical_key(value) for value in (unicode_query_spans(query) if spans is None else spans)]
-    return list(dict.fromkeys(terms + _v723.exact_anchor_terms(query)))
+    ascii_terms = _v723.exact_anchor_terms(query)
+    return list(dict.fromkeys(terms + ascii_terms + [anchor_canonical_key(term) for term in ascii_terms]))
 
 
 def anchor_mention_spans(query: str, name: str) -> list[tuple[int, int]]:
@@ -212,8 +223,15 @@ def anchor_mention_spans(query: str, name: str) -> list[tuple[int, int]]:
     if not surface:
         return []
     if name.isascii():
-        pattern = r"(?<![\w-])" + re.escape(surface) + r"(?![\w-])"
-        return [match.span() for match in re.finditer(pattern, text)]
+        def joins_word(char: str) -> bool:
+            return not has_han(char) and (char.isalnum() or char in "_-")
+
+        return [
+            (start, end)
+            for start, end in (m.span() for m in re.finditer(re.escape(surface), text))
+            if (start == 0 or not joins_word(text[start - 1]))
+            and (end == len(text) or not joins_word(text[end]))
+        ]
     return list(literal_spans(text, surface))
 
 
@@ -221,6 +239,17 @@ def query_mentions_anchor(query: str, name: str) -> bool:
     if has_unicode_letters(query) or has_unicode_letters(name):
         return bool(anchor_mention_spans(query, name))
     return _v723.query_mentions_anchor(query, name)
+
+
+def anchored_short_predicates(query: str, names: Iterable[str]) -> set[str]:
+    if not has_han(query):
+        return set()
+    text = normalized_text(query)
+    tails = {text[end:].lstrip() for name in names for _, end in anchor_mention_spans(query, name)}
+    return {
+        predicate for predicate, forms in _SHORT_HAN_PREDICATES.items()
+        if any(tail.startswith(forms) for tail in tails)
+    }
 
 
 def _canonical_role(role: object) -> str | None:
@@ -480,6 +509,7 @@ def rank_relation_facts(
     *,
     exact_anchor_ids: Iterable[str],
     limit: int | None = None,
+    short_predicates: Collection[str] = (),
 ) -> list[T]:
     plan = plan_query(query)
     exact_ids = {str(value) for value in exact_anchor_ids}
@@ -494,7 +524,7 @@ def rank_relation_facts(
             exact_anchor_ids=exact_ids,
             limit=len(facts),
             planner=plan_query,
-            predicate_scorer=predicate_match_score,
+            predicate_scorer=partial(predicate_match_score, short_predicates=short_predicates),
             require_specific_support=not has_unicode_letters(query),
         )
 

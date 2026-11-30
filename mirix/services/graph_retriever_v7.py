@@ -522,7 +522,12 @@ class V7Retriever:
         rank_relation_facts = getattr(_pol, "rank_relation_facts")
 
         hints = predicate_hints(query)
-        if not exact_anchors or (not hints and not unicode_terms):
+        short_by_anchor = {}
+        for hit in exact_anchors:
+            short = _pol.anchored_short_predicates(query, (hit.name, *hit.aliases))
+            if short:
+                short_by_anchor[hit.id] = sorted(short)
+        if not exact_anchors or (not hints and not unicode_terms and not short_by_anchor):
             return [], []
         anchor_ids = [hit.id for hit in exact_anchors]
         cypher = """
@@ -533,6 +538,7 @@ class V7Retriever:
                     replace(replace(toLower(f.predicate), '_', ' '), '-', ' '), ' ')
                   WHERE token IN $predicate_hints)
            OR normalize(toLower(f.predicate)) IN $unicode_terms
+           OR f.predicate IN coalesce($short_by_anchor[aid], [])
         WITH DISTINCT f
         // Deterministic truncation. This LIMIT had no ORDER BY, so WHICH facts
         // survived the cap depended on Neo4j's traversal order — meaning any change
@@ -560,6 +566,7 @@ class V7Retriever:
                 user_id=user_id,
                 predicate_hints=hints,
                 unicode_terms=unicode_terms or [],
+                short_by_anchor=short_by_anchor,
                 fact_cap=240,
             )
             async for rec in result:
@@ -619,6 +626,7 @@ class V7Retriever:
             candidates,
             exact_anchor_ids=anchor_ids,
             limit=max(0, limit - len(chain_rows)),
+            short_predicates={term for terms in short_by_anchor.values() for term in terms},
         )
         rows.extend(chain_rows)
         for chain in chain_rows:

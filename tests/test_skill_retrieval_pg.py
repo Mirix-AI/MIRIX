@@ -567,13 +567,13 @@ async def test_non_ascii_triggers_are_indexed_as_words(t):
 async def test_han_skill_prefilter_keeps_weighted_scores_and_scope(t, monkeypatch):
     from mirix import constants
 
-    await add(t, "han-target", name="launch-guide", triggers=["请检查青岚7号是否准备就绪"])
+    await add(t, "han-target", name="launch-guide", triggers=["请检查青岚7号是否准备就绪", "操作前先泡绿茶"])
     await add(t, "han-distractor", name="service-guide", description="确认白汀7号已经停靠港口")
     await add(t, "han-private", name="private-guide", description="青岚7号", scope="private")
 
-    async def rank(max_docs):
+    async def rank(max_docs, query="青岚7号"):
         monkeypatch.setattr(constants, "SKILL_BM25_MAX_DOCS", max_docs)
-        return await t.mgr.retrieve_skills("青岚7号", t.user, [SCOPE], method="bm25")
+        return await t.mgr.retrieve_skills(query, t.user, [SCOPE], method="bm25")
 
     full = await rank(20_000)
     prefiltered = await rank(1)
@@ -581,6 +581,12 @@ async def test_han_skill_prefilter_keeps_weighted_scores_and_scope(t, monkeypatc
     assert full.diagnostics.bm25.doc_freq == prefiltered.diagnostics.bm25.doc_freq == {"青岚": 1, "岚7": 1}
     assert full.diagnostics.bm25.n_docs == prefiltered.diagnostics.bm25.n_docs == 2
     assert not full.diagnostics.bm25.prefiltered and prefiltered.diagnostics.bm25.prefiltered
+    assert _trace(full, "han-target").bm25 == pytest.approx(_trace(prefiltered, "han-target").bm25)
+
+    full = await rank(20_000, "茶")
+    prefiltered = await rank(1, "茶")
+    assert _ids(full) == _ids(prefiltered) == ["han-target"]
+    assert full.diagnostics.bm25.doc_freq == prefiltered.diagnostics.bm25.doc_freq == {"茶": 1}
     assert _trace(full, "han-target").bm25 == pytest.approx(_trace(prefiltered, "han-target").bm25)
 
 

@@ -28,14 +28,57 @@ def test_unicode_lookup_uses_full_identity(query, name, misleading):
 
 def test_exact_mentions_do_not_match_a_numeric_prefix():
     assert not policy.query_mentions_anchor("设备青岚70出了什么问题", "青岚7")
-    assert not policy.query_mentions_anchor("问一下中文RAG检索", "RAG")
+    assert not policy.query_mentions_anchor("问一下中文-RAG检索", "RAG")
+
+
+@pytest.mark.parametrize(
+    ("query", "name"),
+    [
+        ("我之前用Python做了什么", "Python"),
+        ("我们之前讨论过MIRIX吗", "MIRIX"),
+        ("她提到Silver Compass了吗", "Silver Compass"),
+    ],
+)
+def test_han_can_border_a_complete_ascii_anchor(query, name):
+    assert policy.query_mentions_anchor(query, name)
+    assert anchor_canonical_key(name) in policy.exact_anchor_terms(query)
+
+
+@pytest.mark.parametrize("query", ["她用CPython做了什么", "她用Python3做了什么",
+                                  "她用micro-Python做了什么", "她用Python_sdk做了什么",
+                                  "她用éPython做了什么"])
+def test_ascii_anchor_still_requires_a_non_han_word_boundary(query):
+    assert not policy.query_mentions_anchor(query, "Python")
+
+
+@pytest.mark.parametrize(
+    ("query", "name", "expected"),
+    [
+        ("林禾买了什么", "林禾", {"买"}),
+        ("林禾住在哪里", "林禾", {"住"}),
+        ("林禾买了什么，王蓉住在哪里", "王蓉", {"住"}),
+        ("我应该记住林禾的名字", "林禾", set()),
+        ("林禾住院了吗", "林禾", set()),
+        ("林禾买卖行业的记录", "林禾", set()),
+        ("有人买了东西", "林禾", set()),
+        ("林禾住在哪里", "王蓉", set()),
+    ],
+)
+def test_single_han_predicates_require_a_local_exact_anchor(query, name, expected):
+    terms = policy.anchored_short_predicates(query, [name])
+    assert terms == expected
+    for predicate in ("买", "住"):
+        assert policy.predicate_match_score(query, predicate) == 0
+        score = policy.predicate_match_score(query, predicate, short_predicates=terms)
+        assert (score > 0) == (predicate in expected)
 
 
 def test_nested_mixed_name_does_not_open_an_unrelated_anchor():
     full = graph.V7AnchorHit("full", "中文RAG检索", "method", 1.0)
     part = graph.V7AnchorHit("part", "RAG检索", "method", 1.0)
+    acronym = graph.V7AnchorHit("acronym", "RAG", "method", 1.0)
     match = graph.V7Retriever._match_unicode_anchors
-    assert match("中文RAG检索用于什么？", [part, full]) == [full]
+    assert match("中文RAG检索用于什么？", [part, acronym, full]) == [full]
     assert match("对比中文RAG检索和RAG检索", [part, full]) == [full, part]
 
 

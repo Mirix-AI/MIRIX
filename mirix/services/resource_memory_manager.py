@@ -169,6 +169,8 @@ class ResourceMemoryManager:
 
         from mirix.database.filter_tags_query import build_filter_tags_raw_sql
 
+        han_terms = han_search.query_terms(query_text) if has_han(query_text) else None
+
         # Clean and prepare the search query
         cleaned_query = self._clean_text_for_search(query_text)
         if not cleaned_query.strip():
@@ -191,7 +193,7 @@ class ResourceMemoryManager:
                 else:
                     tsquery_parts.append(f"'{escaped_word}'")
 
-        if not tsquery_parts:
+        if not tsquery_parts and not han_terms:
             return []
 
         # Use AND logic for multiple terms to find more relevant documents
@@ -200,7 +202,7 @@ class ResourceMemoryManager:
             tsquery_string_and = " & ".join(tsquery_parts)  # AND logic for precision
             tsquery_string_or = " | ".join(tsquery_parts)  # OR logic for recall
         else:
-            tsquery_string_and = tsquery_string_or = tsquery_parts[0]
+            tsquery_string_and = tsquery_string_or = next(iter(tsquery_parts), "")
 
         # Determine which field to search based on search_field
         if search_field == "title":
@@ -231,7 +233,6 @@ class ResourceMemoryManager:
                 to_tsquery('english', :tsquery), 32)"""
 
         ts_config = "english"
-        han_terms = han_search.query_terms(query_text) if has_han(query_text) else None
         if han_terms is not None:
             if not han_terms:
                 return []

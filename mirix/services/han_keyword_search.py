@@ -21,8 +21,13 @@ _PG_UNITS = rf"({HAN})|((?:(?!{HAN})[[:alnum:]])+)|."
 _MAX_TERMS = 32
 
 
+def is_single_han_keyword(query: str) -> bool:
+    value = normalized_text(query)
+    return len(value) == 1 and has_han(value)
+
+
 def query_terms(query: str, *, limit: int | None = _MAX_TERMS) -> list[str]:
-    terms = list(dict.fromkeys(word_tokens(query)))
+    terms = list(dict.fromkeys(word_tokens(query, han_unigrams=is_single_han_keyword(query))))
     # A shared numeric suffix such as "7号" is not evidence by itself.
     informative = [term for term in terms if not term[0].isdigit()]
     return (informative or terms)[:limit]
@@ -30,7 +35,8 @@ def query_terms(query: str, *, limit: int | None = _MAX_TERMS) -> list[str]:
 
 def rank_documents(documents: Sequence[str], query: str, limit: int | None) -> list[int]:
     terms = query_terms(query)
-    tokenized = [list(word_tokens(document)) for document in documents]
+    han_unigrams = is_single_han_keyword(query)
+    tokenized = [list(word_tokens(document, han_unigrams=han_unigrams)) for document in documents]
     if not terms or not any(tokenized):
         return []
     term_set = set(terms)
@@ -51,17 +57,15 @@ def pg_normalized(column_sql: str) -> str:
     return f"normalize(lower(coalesce({column_sql}, '')))"
 
 
-def pg_vector(column_sql: str) -> str:
+def pg_vector(column_sql: str, *, han_unigrams: bool = False) -> str:
     """Native FTS over adjacent Han units; schema and English indexes stay intact."""
     value = pg_normalized(column_sql)
+    token = "unit" if han_unigrams else """CASE
+        WHEN (is_han OR following_han) AND following IS NOT NULL THEN unit || following
+        WHEN NOT is_han AND NOT coalesce(previous_han, false) THEN unit
+    END"""
     return f"""to_tsvector('simple', coalesce((
-        SELECT string_agg(
-            CASE
-                WHEN (is_han OR following_han) AND following IS NOT NULL
-                    THEN unit || following
-                WHEN NOT is_han AND NOT coalesce(previous_han, false)
-                    THEN unit
-            END, ' ' ORDER BY pos)
+        SELECT string_agg({token}, ' ' ORDER BY pos)
         FROM (
             SELECT coalesce(part[1], part[2]) AS unit, part[1] IS NOT NULL AS is_han,
                    lag(part[1] IS NOT NULL) OVER w AS previous_han,

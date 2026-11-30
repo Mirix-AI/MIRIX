@@ -26,15 +26,18 @@ def has_unicode_letters(value: str) -> bool:
     return any(ch.isalpha() and not ch.isascii() for ch in value or "")
 
 
-def word_tokens(value: str) -> Iterator[str]:
+def word_tokens(value: str, *, han_unigrams: bool = False) -> Iterator[str]:
     """Use Han-adjacent pairs, keeping other scripts and numbers in runs."""
     for word in _WORD_RE.findall(normalized_text(value)):
         if not has_han(word):
             yield word
             continue
         units = _UNITS.findall(word)
-        for left, right in zip(units, units[1:]):
-            yield left + right
+        if han_unigrams:
+            yield from units
+        else:
+            for left, right in zip(units, units[1:]):
+                yield left + right
 
 
 def _requires_boundary(ch: str) -> bool:

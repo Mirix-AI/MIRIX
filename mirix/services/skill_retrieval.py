@@ -452,12 +452,17 @@ class SkillRetrievalResult:
 # --------------------------------------------------------------------------- #
 
 
-def tokenize(value: Optional[str], *, segment_han: bool = False) -> List[str]:
+def tokenize(
+    value: Optional[str], *, segment_han: bool = False, han_unigrams: bool = False,
+) -> List[str]:
     """The SQLite path's tokenizer: lower case, runs of letters and digits,
     English stop words dropped. No stemming."""
     if not value:
         return []
-    tokens = word_tokens(str(value)) if segment_han else _TOKEN_PATTERN.findall(str(value).lower())
+    tokens = (
+        word_tokens(str(value), han_unigrams=han_unigrams)
+        if segment_han else _TOKEN_PATTERN.findall(str(value).lower())
+    )
     return [
         token
         for token in tokens
@@ -483,7 +488,10 @@ def cap_query_terms(
 
 
 def weighted_term_frequencies(
-    weighted_texts: Iterable[Tuple[Optional[str], float]], *, segment_han: bool = False,
+    weighted_texts: Iterable[Tuple[Optional[str], float]],
+    *,
+    segment_han: bool = False,
+    han_unigrams: bool = False,
 ) -> Tuple[Dict[str, float], float]:
     """(term -> weighted frequency, document length) of texts whose every token
     position counts its text's weight — the Python twin of the Postgres
@@ -491,7 +499,7 @@ def weighted_term_frequencies(
     frequencies: Dict[str, float] = {}
     length = 0.0
     for value, weight in weighted_texts:
-        for token in tokenize(value, segment_han=segment_han):
+        for token in tokenize(value, segment_han=segment_han, han_unigrams=han_unigrams):
             frequencies[token] = frequencies.get(token, 0.0) + weight
             length += weight
     return frequencies, length
@@ -945,8 +953,9 @@ async def _read_postgres(
 
     scoped_query = filters
     if segment_han and query_terms:
+        han_unigrams = han_search.is_single_han_keyword(query)
         han_vector = " || ".join(
-            f"setweight({han_search.pg_vector(column)}, '{weight}')"
+            f"setweight({han_search.pg_vector(column, han_unigrams=han_unigrams)}, '{weight}')"
             for column, weight in (("name", "A"), (RETRIEVAL_TSV_TRIGGERS_TEXT, "A"), ("description", "B"))
         )
         # Evaluate the Unicode document expression once per scoped candidate in
@@ -1090,6 +1099,7 @@ def _sqlite_corpus(
 ) -> _Corpus:
     """The SQLite corpus: Python tokens and cosines (runs off the event loop)."""
     segment_han = has_han(query)
+    han_unigrams = han_search.is_single_han_keyword(query)
     query_terms, dropped = cap_query_terms(
         han_search.query_terms(query, limit=None) if segment_han else tokenize(query)
     )
@@ -1098,7 +1108,9 @@ def _sqlite_corpus(
     candidates = []
     for row in rows:
         term_freqs, doc_len = weighted_term_frequencies(
-            skill_weighted_texts(row.name, row.triggers, row.description), segment_han=segment_han,
+            skill_weighted_texts(row.name, row.triggers, row.description),
+            segment_han=segment_han,
+            han_unigrams=han_unigrams,
         )
         vector = row.retrieval_embedding
         candidates.append(

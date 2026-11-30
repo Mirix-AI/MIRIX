@@ -21,6 +21,7 @@ from mirix.services.knowledge_vault_manager import KnowledgeVaultManager
 from mirix.services.procedural_memory_manager import ProceduralMemoryManager
 from mirix.services.resource_memory_manager import ResourceMemoryManager
 from mirix.services.semantic_memory_manager import SemanticMemoryManager
+from mirix.services.skill_retrieval import _bm25_scores, _sqlite_corpus
 
 
 @pytest.mark.parametrize(
@@ -40,6 +41,19 @@ def test_han_terms_keep_latin_runs_and_drop_uninformative_numeric_suffix():
     assert query_terms("青岚7号") == ["青岚", "岚7"]
     assert query_terms("7号") == ["7号"]
     assert rank_documents(["林禾完成了记录"], "从何处来", 3) == []
+
+
+@pytest.mark.parametrize(("query", "target"), [("猫", 0), ("茶", 1)])
+def test_single_han_keyword_matches_a_character_in_continuous_text(query, target):
+    documents = ["档案记载林禾养了一只猫。", "林禾购买了绿茶。", "昨夜林禾到达星港。"]
+    assert query_terms(query) == [query]
+    assert rank_documents(documents, query, 3) == [target]
+    rows = [
+        SimpleNamespace(id=str(i), name="record", triggers=[], description=body, retrieval_embedding=None)
+        for i, body in enumerate(documents)
+    ]
+    corpus = _sqlite_corpus(rows, query, None)
+    assert {key for key, score in _bm25_scores(corpus).items() if score > 0} == {str(target)}
 
 
 def _memory_rows():
@@ -117,8 +131,8 @@ async def test_han_keyword_managers_keep_scopes_and_search_fields(tmp_path, monk
             await session.flush()
             for model, _, _, field, attributes in _memory_rows():
                 for label, scope, content in (
-                    ("target", "review", "档案记载林禾昨夜到达星港。"),
-                    ("private", "private", "林禾"),
+                    ("target", "review", "档案记载林禾昨夜到达星港，带了猫粮和绿茶。"),
+                    ("private", "private", "林禾带了猫粮和绿茶。"),
                     ("distractor", "review", "林舟今天在云汀。"),
                 ):
                     row = dict(attributes)
@@ -139,19 +153,20 @@ async def test_han_keyword_managers_keep_scopes_and_search_fields(tmp_path, monk
 
         for model, manager_type, method, field, _ in _memory_rows():
             manager = manager_type()
-            params = dict(
-                agent_state=agent,
-                query="林禾后来去了哪里？",
-                search_field=field,
-                search_method="bm25",
-                limit=3,
-                timezone_str="UTC",
-                scopes=["review"],
-            )
-            items = await getattr(manager, method)(user=user, **params)
-            assert [row.id for row in items] == [f"{uid}-target"], model.__name__
-            by_org = await getattr(manager, method + "_by_org")(organization_id=org, **params)
-            assert [row.id for row in by_org] == [f"{uid}-target"], model.__name__
-            if model in (EpisodicEvent, SemanticMemoryItem):
-                assert items[0].source_refs == [{"turn_id": 1}]
+            for query in ("林禾后来去了哪里？", "猫", "茶"):
+                params = dict(
+                    agent_state=agent,
+                    query=query,
+                    search_field=field,
+                    search_method="bm25",
+                    limit=3,
+                    timezone_str="UTC",
+                    scopes=["review"],
+                )
+                items = await getattr(manager, method)(user=user, **params)
+                assert [row.id for row in items] == [f"{uid}-target"], model.__name__
+                by_org = await getattr(manager, method + "_by_org")(organization_id=org, **params)
+                assert [row.id for row in by_org] == [f"{uid}-target"], model.__name__
+                if model in (EpisodicEvent, SemanticMemoryItem):
+                    assert items[0].source_refs == [{"turn_id": 1}]
     stale.assert_not_awaited()
