@@ -34,6 +34,7 @@ import json
 import re
 from dataclasses import dataclass, field
 from typing import List, Optional, Tuple
+from unicodedata import category, normalize
 
 from mirix.log import get_logger
 from mirix.services.lightrag_extractor import ExtractedEntity, call_openai_chat
@@ -196,18 +197,48 @@ class FrameResult:
         return out
 
 
+_LITERAL_KEY_ALIASES = {
+    "日期": "date",
+    "事件日期": "event_date",
+    "发生日期": "event_date",
+    "發生日期": "event_date",
+    "发生时间": "event_time",
+    "發生時間": "event_time",
+    "时间": "time",
+    "時間": "time",
+    "状态": "status",
+    "狀態": "status",
+}
+
+
+def _clean_label(value: object, limit: int) -> str:
+    label = str(value).strip().lower()
+    if label.isascii():
+        return re.sub(r"[^a-z0-9_]", "_", label)[:limit]
+    return "".join(
+        ch if ch == "_" or category(ch)[0] in "LMN" else "_"
+        for ch in normalize("NFC", label)
+    )[:limit]
+
+
 def _clean_literals(raw) -> dict:
     if not isinstance(raw, dict):
         return {}
     out = {}
+    aliases = {}
     for k, v in raw.items():
-        key = re.sub(r"[^a-z0-9_]", "_", str(k).strip().lower())[:40]
+        key = _clean_label(k, 40)
         if not key or v is None:
             continue
         val = str(v).strip()[:200]
         if val:
-            out[key] = val
-    return out
+            canonical = _LITERAL_KEY_ALIASES.get(key)
+            if canonical is None:
+                out[key] = val
+            else:
+                aliases.setdefault(canonical, val)
+    # An explicit schema key wins regardless of the order of model output.
+    return {**aliases, **out}
 
 
 def _parse(raw: str, *, canon_roles: Optional[bool] = None) -> FrameResult:
@@ -239,13 +270,12 @@ def _parse(raw: str, *, canon_roles: Optional[bool] = None) -> FrameResult:
         if not pred:
             continue
         args: List[Tuple[str, str]] = []
-        seen_roles: set = set()
         literal_spill: dict = {}
         for a in fr.get("args", []) or []:
             if not isinstance(a, dict):
                 continue
             name = str(a.get("name") or "").strip()
-            role = re.sub(r"[^a-z0-9_]", "_", str(a.get("role") or "arg").strip().lower())[:32]
+            role = _clean_label(a.get("role") or "arg", 32)
             if canon_roles:
                 # spouse1/spouse2, meaning1/meaning2 — the model numbers symmetric
                 # roles. The number carries nothing the arg name does not already have.
@@ -272,7 +302,6 @@ def _parse(raw: str, *, canon_roles: Optional[bool] = None) -> FrameResult:
             # Same role twice in one frame (two destinations) is legitimate; the
             # storage layer keys on (role, name) so both survive.
             args.append((role, name))
-            seen_roles.add(role)
         if len(args) < 2:
             # A frame needs at least two participants to assert a relation. One-arg
             # frames are almost always an entity mention the extractor over-read.
@@ -285,6 +314,7 @@ def _parse(raw: str, *, canon_roles: Optional[bool] = None) -> FrameResult:
 
 
 _COVERAGE_QUOTED_RE = re.compile(r"[\"“]([^\"“”]{2,80})[\"”]")
+_COVERAGE_PAIRED_QUOTE_RE = re.compile(r'"([^"\n]{2,80})"|“([^“”\n]{2,80})”|‘([^‘’\n]{2,80})’|「([^「」\n]{2,80})」|『([^『』\n]{2,80})』')
 _COVERAGE_DATE_RE = re.compile(
     r"\b(?:19|20)\d{2}\b|\b\d{1,2}\s+(?:January|February|March|April|May|"
     r"June|July|August|September|October|November|December)(?:\s*,?\s*(?:19|20)\d{2})?\b",
@@ -400,7 +430,19 @@ def _coverage_gaps(text: str, result: FrameResult) -> list[str]:
                 out.append(candidate)
         return out
 
-    quoted_missing = missing_candidates(quoted_candidates)
+    # For explicit Unicode names, checking only the ASCII fragments can report
+    # the wrong name as covered (e.g. two products sharing the same number).
+    unicode_quoted = [
+        next(value for value in match.groups() if value is not None).strip()
+        for match in _COVERAGE_PAIRED_QUOTE_RE.finditer(source)
+    ]
+    quoted_missing = missing_candidates([value for value in quoted_candidates if value.isascii()])
+    normalized_rendered = normalize("NFC", rendered)
+    quoted_missing.extend(
+        value for value in unicode_quoted
+        if len(value) >= 2 and not value.isascii() and any(ch.isalpha() for ch in value)
+        and normalize("NFC", value.lower()) not in normalized_rendered
+    )
     date_missing = missing_candidates(date_candidates)
     number_missing = missing_candidates(number_candidates)
 
