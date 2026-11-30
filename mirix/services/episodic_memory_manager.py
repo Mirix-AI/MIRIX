@@ -19,6 +19,8 @@ from mirix.schemas.agent import AgentState
 from mirix.schemas.client import Client as PydanticClient
 from mirix.schemas.episodic_memory import EpisodicEvent as PydanticEpisodicEvent
 from mirix.schemas.user import User as PydanticUser
+from mirix.services import han_keyword_search as han_search
+from mirix.services.unicode_search import has_han
 from mirix.services.utils import build_query, update_timezone
 from mirix.settings import settings
 from mirix.utils import enforce_types, to_naive_utc
@@ -874,7 +876,7 @@ class EpisodicMemoryManager:
 
         redis_client = get_redis_client()
 
-        if use_cache and redis_client:
+        if use_cache and redis_client and not (search_method == "bm25" and has_han(query)):
             try:
                 # Case 1: No query - get recent items
                 if not query or query == "":
@@ -1104,6 +1106,13 @@ class EpisodicMemoryManager:
                         if not all_events:
                             return []
 
+                        if has_han(query):
+                            documents = [
+                                (getattr(item, search_field) or "") if search_field in ('summary', 'details', 'actor', 'event_type') else (item.details or "")
+                                for item in all_events
+                            ]
+                            return [all_events[index].to_pydantic() for index in han_search.rank_documents(documents, query, limit)]
+
                         # Prepare documents for BM25
                         documents = []
                         valid_events = []
@@ -1309,12 +1318,22 @@ class EpisodicMemoryManager:
                 setweight(to_tsvector('english', coalesce(event_type, '')), 'D'),
                 to_tsquery('english', :tsquery), 32)"""
 
+        ts_config = "english"
+        han_terms = han_search.query_terms(query_text) if has_han(query_text) else None
+        if han_terms is not None:
+            if not han_terms:
+                return []
+            tsquery_string_and = han_search.tsquery(han_terms, "&")
+            tsquery_string_or = han_search.tsquery(han_terms, "|")
+            tsvector_sql, rank_sql = han_search.pg_fulltext(search_field, ('summary', 'details', 'actor', 'event_type'))
+            ts_config = "simple"
+
         # Build WHERE clause with temporal filtering
         # Note: Must explicitly include all filters here since we're building raw SQL
         # The base_query parameter is not used, but kept for API compatibility
         where_clauses = [
             "is_deleted = false",
-            f"{tsvector_sql} @@ to_tsquery('english', :tsquery)",
+            f"{tsvector_sql} @@ to_tsquery('{ts_config}', :tsquery)",
             "user_id = :user_id",
         ]
         query_params = {
@@ -1322,6 +1341,8 @@ class EpisodicMemoryManager:
             "user_id": user.id,
             "limit_val": limit or 50,
         }
+        if han_terms:
+            query_params.update(han_search.pg_query_params(query_text, han_terms))
 
         from mirix.database.filter_tags_query import build_filter_tags_raw_sql
 
@@ -1338,6 +1359,9 @@ class EpisodicMemoryManager:
             query_params["end_date"] = end_date
 
         where_clause = " AND ".join(where_clauses)
+        # Raw partial rows need the non-nullable provenance fields when native
+        # Han ranking succeeds (the ILIKE fallback selected them already).
+        provenance = "source_refs," if han_terms else ""
 
         # Try AND query first for more precise results
         try:
@@ -1347,7 +1371,7 @@ class EpisodicMemoryManager:
                     id, created_at, occurred_at, actor, event_type,
                     summary, details, summary_embedding, details_embedding,
                     embedding_config, organization_id, last_modify, user_id,
-                    {rank_sql} as rank_score
+                    {provenance} {rank_sql} as rank_score
                 FROM episodic_memory
                 WHERE {where_clause}
                 ORDER BY rank_score DESC, created_at DESC
@@ -1359,7 +1383,7 @@ class EpisodicMemoryManager:
             results = result.all()
 
             # If AND query returns sufficient results, use them
-            if len(results) >= min(limit or 10, 10):
+            if len(results) >= min(limit or 10, 10) or (han_terms and (results or len(han_terms) == 1)):
                 episodic_memory = []
                 for row in results:
                     data = dict(row._mapping)
@@ -1367,7 +1391,7 @@ class EpisodicMemoryManager:
                     data.pop("rank_score", None)
 
                     # Parse JSON fields that are returned as strings from raw SQL
-                    json_fields = ["last_modify", "embedding_config"]
+                    json_fields = ["last_modify", "embedding_config", "source_refs"]
                     for field in json_fields:
                         if field in data and isinstance(data[field], str):
                             try:
@@ -1400,7 +1424,7 @@ class EpisodicMemoryManager:
                     id, created_at, occurred_at, actor, event_type,
                     summary, details, summary_embedding, details_embedding,
                     embedding_config, organization_id, last_modify, user_id,
-                    {rank_sql} as rank_score
+                    {provenance} {rank_sql} as rank_score
                 FROM episodic_memory
                 WHERE {where_clause}
                 ORDER BY rank_score DESC, created_at DESC
@@ -1417,7 +1441,7 @@ class EpisodicMemoryManager:
                 data.pop("rank_score", None)
 
                 # Parse JSON fields that are returned as strings from raw SQL
-                json_fields = ["last_modify", "embedding_config"]
+                json_fields = ["last_modify", "embedding_config", "source_refs"]
                 for field in json_fields:
                     if field in data and isinstance(data[field], str):
                         try:
@@ -1637,7 +1661,7 @@ class EpisodicMemoryManager:
 
         redis_client = get_redis_client()
 
-        if use_cache and redis_client:
+        if use_cache and redis_client and not (search_method == "bm25" and has_han(query)):
             try:
                 # Case 1: No query - get recent items
                 if not query or query == "":
@@ -1805,11 +1829,16 @@ class EpisodicMemoryManager:
                     text_field = EpisodicEvent.details
 
                 # Use ts_rank_cd for BM25-like scoring
-                tsquery = func.plainto_tsquery("english", query)
-                tsvector = func.to_tsvector("english", text_field)
-                rank = func.ts_rank_cd(tsvector, tsquery).label("rank")
+                if has_han(query):
+                    if not settings.mirix_pg_uri_no_default:
+                        return await han_search.sqlite_keyword_rows(session, base_query, text_field.key, query, limit)
+                    base_query = han_search.pg_keyword_order(base_query, text_field, query)
+                else:
+                    tsquery = func.plainto_tsquery("english", query)
+                    tsvector = func.to_tsvector("english", text_field)
+                    rank = func.ts_rank_cd(tsvector, tsquery).label("rank")
 
-                base_query = base_query.add_columns(rank).where(tsvector.op("@@")(tsquery)).order_by(rank.desc())
+                    base_query = base_query.add_columns(rank).where(tsvector.op("@@")(tsquery)).order_by(rank.desc())
 
             if limit:
                 base_query = base_query.limit(limit)

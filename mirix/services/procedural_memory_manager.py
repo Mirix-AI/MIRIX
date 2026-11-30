@@ -16,6 +16,7 @@ from typing import (
     Optional,
     Sequence,
     Tuple,
+    cast,
 )
 
 import numpy as np
@@ -51,8 +52,10 @@ from mirix.schemas.procedural_memory import (
 from mirix.schemas.skill_version import SKILL_VERSIONED_FIELDS
 from mirix.schemas.skill_version import SkillVersion as PydanticSkillVersion
 from mirix.schemas.user import User as PydanticUser
+from mirix.services import han_keyword_search as han_search
 from mirix.services import skill_history as history
 from mirix.services.retry_policy import retry_call
+from mirix.services.unicode_search import has_han
 from mirix.services.utils import build_query, localize_timestamps, update_timezone
 from mirix.settings import settings
 from mirix.utils import enforce_types
@@ -676,9 +679,18 @@ class ProceduralMemoryManager:
                 setweight(to_tsvector('english', coalesce(entry_type, '')), 'C'),
                 to_tsquery('english', :tsquery), 32)"""
 
+        ts_config = "english"
+        han_terms = han_search.query_terms(query_text) if has_han(query_text) else None
+        if han_terms is not None:
+            if not han_terms:
+                return []
+            tsquery_string = han_search.tsquery(han_terms, "|")
+            tsvector_sql, rank_sql = han_search.pg_fulltext(search_field, ('description', 'instructions', 'entry_type'))
+            ts_config = "simple"
+
         # Build WHERE clauses dynamically
         where_clauses = [
-            f"{tsvector_sql} @@ to_tsquery('english', :tsquery)",
+            f"{tsvector_sql} @@ to_tsquery('{ts_config}', :tsquery)",
             "user_id = :user_id",
             # Exclude soft-deleted skills from the native PG full-text path too,
             # so a curator soft-delete is excluded from retrieval everywhere.
@@ -689,6 +701,8 @@ class ProceduralMemoryManager:
             "user_id": user.id,
             "limit_val": limit or 50,
         }
+        if han_terms:
+            query_params.update(han_search.pg_query_params(query_text, han_terms))
 
         ft_clauses, ft_params = build_filter_tags_raw_sql(filter_tags, scopes=scopes)
         where_clauses.extend(ft_clauses)
@@ -2805,6 +2819,16 @@ class ProceduralMemoryManager:
                         if not all_items:
                             return []
 
+                        if has_han(query):
+                            documents = [
+                                (getattr(item, search_field) or "") if search_field in ('description', 'instructions', 'entry_type') else (" ".join((item.description or "", item.instructions or "", item.entry_type or "")))
+                                for item in all_items
+                            ]
+                            return [
+                                PydanticProceduralMemoryItem.model_validate(all_items[index])
+                                for index in han_search.rank_documents(documents, query, limit)
+                            ]
+
                         # Prepare documents for BM25
                         documents = []
                         valid_items = []
@@ -3354,15 +3378,23 @@ class ProceduralMemoryManager:
                 else:
                     text_field = ProceduralMemoryItem.description
 
-                tsquery = func.plainto_tsquery("english", query)
-                tsvector = func.to_tsvector("english", text_field)
-                rank = func.ts_rank_cd(tsvector, tsquery).label("rank")
+                if has_han(query):
+                    if not settings.mirix_pg_uri_no_default:
+                        return cast(
+                            List[PydanticProceduralMemoryItem],
+                            await han_search.sqlite_keyword_rows(session, base_query, text_field.key, query, limit),
+                        )
+                    base_query = han_search.pg_keyword_order(base_query, text_field, query)
+                else:
+                    tsquery = func.plainto_tsquery("english", query)
+                    tsvector = func.to_tsvector("english", text_field)
+                    rank = func.ts_rank_cd(tsvector, tsquery).label("rank")
 
-                base_query = (
-                    base_query.add_columns(rank)
-                    .where(tsvector.op("@@")(tsquery))
-                    .order_by(rank.desc())
-                )
+                    base_query = (
+                        base_query.add_columns(rank)
+                        .where(tsvector.op("@@")(tsquery))
+                        .order_by(rank.desc())
+                    )
 
             if limit:
                 base_query = base_query.limit(limit)
