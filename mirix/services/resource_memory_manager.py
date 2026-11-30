@@ -19,6 +19,8 @@ from mirix.schemas.resource_memory import (
     ResourceMemoryItemUpdate,
 )
 from mirix.schemas.user import User as PydanticUser
+from mirix.services import han_keyword_search as han_search
+from mirix.services.unicode_search import has_han
 from mirix.services.utils import build_query, update_timezone
 from mirix.settings import settings
 from mirix.utils import enforce_types
@@ -167,6 +169,8 @@ class ResourceMemoryManager:
 
         from mirix.database.filter_tags_query import build_filter_tags_raw_sql
 
+        han_terms = han_search.query_terms(query_text) if has_han(query_text) else None
+
         # Clean and prepare the search query
         cleaned_query = self._clean_text_for_search(query_text)
         if not cleaned_query.strip():
@@ -189,7 +193,7 @@ class ResourceMemoryManager:
                 else:
                     tsquery_parts.append(f"'{escaped_word}'")
 
-        if not tsquery_parts:
+        if not tsquery_parts and not han_terms:
             return []
 
         # Use AND logic for multiple terms to find more relevant documents
@@ -198,7 +202,7 @@ class ResourceMemoryManager:
             tsquery_string_and = " & ".join(tsquery_parts)  # AND logic for precision
             tsquery_string_or = " | ".join(tsquery_parts)  # OR logic for recall
         else:
-            tsquery_string_and = tsquery_string_or = tsquery_parts[0]
+            tsquery_string_and = tsquery_string_or = next(iter(tsquery_parts), "")
 
         # Determine which field to search based on search_field
         if search_field == "title":
@@ -228,10 +232,19 @@ class ResourceMemoryManager:
                 setweight(to_tsvector('english', coalesce(resource_type, '')), 'D'),
                 to_tsquery('english', :tsquery), 32)"""
 
+        ts_config = "english"
+        if han_terms is not None:
+            if not han_terms:
+                return []
+            tsquery_string_and = han_search.tsquery(han_terms, "&")
+            tsquery_string_or = han_search.tsquery(han_terms, "|")
+            tsvector_sql, rank_sql = han_search.pg_fulltext(search_field, ('title', 'summary', 'content', 'resource_type'))
+            ts_config = "simple"
+
         # Build WHERE clauses dynamically
         where_clauses = [
             "is_deleted = false",
-            f"{tsvector_sql} @@ to_tsquery('english', :tsquery)",
+            f"{tsvector_sql} @@ to_tsquery('{ts_config}', :tsquery)",
             "user_id = :user_id",
         ]
         query_params = {
@@ -239,6 +252,8 @@ class ResourceMemoryManager:
             "user_id": user_id,
             "limit_val": limit or 50,
         }
+        if han_terms:
+            query_params.update(han_search.pg_query_params(query_text, han_terms))
 
         ft_clauses, ft_params = build_filter_tags_raw_sql(filter_tags, scopes=scopes)
         where_clauses.extend(ft_clauses)
@@ -265,7 +280,7 @@ class ResourceMemoryManager:
             results = result.all()
 
             # If AND query returns sufficient results, use them
-            if len(results) >= min(limit or 10, 10):
+            if len(results) >= min(limit or 10, 10) or (han_terms and (results or len(han_terms) == 1)):
                 resources = []
                 for row in results:
                     data = dict(row._mapping)
@@ -567,7 +582,7 @@ class ResourceMemoryManager:
 
         redis_client = get_redis_client()
 
-        if use_cache and redis_client:
+        if use_cache and redis_client and not (search_method == "bm25" and has_han(query)):
             try:
                 if is_empty_query:
                     results = await redis_client.search_recent(
@@ -753,6 +768,13 @@ class ResourceMemoryManager:
 
                     if not all_items:
                         return []
+
+                    if has_han(query):
+                        documents = [
+                            (getattr(item, search_field) or "") if search_field in ('title', 'summary', 'content', 'resource_type') else (item.content or "")
+                            for item in all_items
+                        ]
+                        return [all_items[index].to_pydantic() for index in han_search.rank_documents(documents, query, limit)]
 
                     # Prepare documents for BM25
                     documents = []
@@ -1110,7 +1132,7 @@ class ResourceMemoryManager:
 
         redis_client = get_redis_client()
 
-        if use_cache and redis_client:
+        if use_cache and redis_client and not (search_method == "bm25" and has_han(query)):
             try:
                 # Case 1: No query - recent items
                 if not query or query == "":
@@ -1228,11 +1250,16 @@ class ResourceMemoryManager:
                 from sqlalchemy import func
 
                 text_field = ResourceMemoryItem.content if search_field == "content" else ResourceMemoryItem.summary
-                tsquery = func.plainto_tsquery("english", query)
-                tsvector = func.to_tsvector("english", text_field)
-                rank = func.ts_rank_cd(tsvector, tsquery).label("rank")
+                if has_han(query):
+                    if not settings.mirix_pg_uri_no_default:
+                        return await han_search.sqlite_keyword_rows(session, base_query, text_field.key, query, limit)
+                    base_query = han_search.pg_keyword_order(base_query, text_field, query)
+                else:
+                    tsquery = func.plainto_tsquery("english", query)
+                    tsvector = func.to_tsvector("english", text_field)
+                    rank = func.ts_rank_cd(tsvector, tsquery).label("rank")
 
-                base_query = base_query.add_columns(rank).where(tsvector.op("@@")(tsquery)).order_by(rank.desc())
+                    base_query = base_query.add_columns(rank).where(tsvector.op("@@")(tsquery)).order_by(rank.desc())
 
             if limit:
                 base_query = base_query.limit(limit)

@@ -10,14 +10,16 @@ from __future__ import annotations
 
 from dataclasses import replace
 from datetime import datetime, timezone
+from functools import partial
 from calendar import monthrange
 import re
-from typing import Any, Iterable, Sequence, TypeVar
+from typing import Any, Collection, Iterable, Sequence, TypeVar
 
 from mirix.services import retrieval_policy_v722 as _v722
 from mirix.services import retrieval_policy_v723 as _v723
 from mirix.services.retrieval_policy_v722 import QueryPlan
 from mirix.services.retrieval_policy_v723 import VerificationDecision
+from mirix.services.unicode_search import has_han, has_unicode_letters, literal_span, literal_spans, normalized_text, unicode_query_spans
 
 
 _WORD_RE = re.compile(r"[a-z0-9]+")
@@ -74,6 +76,26 @@ _ROLE_CLASSES = {
 _ROLE_TO_CLASS = {
     role: role_class for role_class, roles in _ROLE_CLASSES.items() for role in roles
 }
+_HAN_ROLES = {
+    "主体": "agent", "主體": "agent", "施事": "agent", "接收者": "recipient",
+    "出发": "source", "出發": "source", "出发地": "source", "出發地": "source", "起点": "source",
+    "起點": "source", "来源": "source", "來源": "source",
+    "抵达": "location", "抵達": "location", "目的地": "location", "地点": "location", "地點": "location",
+    "对象": "object", "對象": "object", "同伴": "companion",
+}
+_HAN_DIRECTIONS = {
+    "由": "agent", "从": "source", "從": "source", "自": "source",
+    "到": "location", "至": "location", "向": "recipient", "给": "recipient", "給": "recipient",
+    "与": "companion", "與": "companion",
+}
+# Admit only common surface forms immediately after an exact seed.
+_SHORT_HAN_PREDICATES = {
+    "买": ("买了", "买过", "买什么", "买哪"),
+    "住": ("住在", "住过", "住哪"),
+}
+_HAN_PLANNED = {"计划", "計劃", "拟定", "擬定", "预定", "預定"}
+_HAN_DATE = re.compile(r"(?<!\d)(\d{4})年\s*(\d{1,2})月\s*(\d{1,2})[日号號]")
+_ISO_DATE = re.compile(r"(?<!\d)(\d{4})-(\d{2})-(\d{2})(?!\d)")
 _PLANNED_WORDS = {
     "aim", "aimed", "intend", "intended", "plan", "planned", "planning",
     "schedule", "scheduled", "want", "wanted", "will", "would",
@@ -92,6 +114,17 @@ _QUESTION_CAPITALS = {
 
 def is_v724(version: str | None) -> bool:
     return (version or "").strip().lower() == "v7.24"
+
+
+def _explicit_dates(query: str) -> list[datetime]:
+    dates = []
+    for pattern in (_HAN_DATE, _ISO_DATE):
+        for match in pattern.finditer(query):
+            try:
+                dates.append(datetime(*map(int, match.groups()), tzinfo=timezone.utc))
+            except ValueError:
+                continue
+    return dates
 
 
 def plan_query(query: str) -> QueryPlan:
@@ -121,11 +154,17 @@ def plan_query(query: str) -> QueryPlan:
         "list_union": (22, 7, 9),
         "count": (26, 8, 12),
     }
-    fact_limit, base_quota, relation_quota = quotas[base.operator]
+    explicit_dates = _explicit_dates(query) if has_han(query) else []
+    operator = "temporal" if explicit_dates and base.operator == "single" else base.operator
+    fact_limit, base_quota, relation_quota = quotas[operator]
     constraints = set(base.constraint_tokens)
     constraints.difference_update(forms)
     return replace(
         base,
+        operator=operator,
+        years=tuple(sorted({date.year for date in explicit_dates})) if explicit_dates else base.years,
+        months=tuple(sorted({date.month for date in explicit_dates})) if explicit_dates else base.months,
+        days=tuple(sorted({date.day for date in explicit_dates})) if explicit_dates else base.days,
         relations=tuple(sorted(relations)),
         predicate_forms=tuple(sorted(forms)),
         constraint_tokens=tuple(sorted(constraints)),
@@ -144,7 +183,15 @@ def canonical_predicate_tokens(predicate: str) -> set[str]:
     return {_EXTRA_FORM_TO_CANONICAL.get(token, token) for token in base}
 
 
-def predicate_match_score(query: str, predicate: str) -> float:
+def predicate_match_score(
+    query: str, predicate: str, *, short_predicates: Collection[str] = (),
+) -> float:
+    if has_unicode_letters(predicate):
+        name = normalized_text(predicate)
+        if len(name) == 1:
+            return 0.72 if name in short_predicates else 0.0
+        matched = literal_span(normalized_text(query), name) is not None
+        return 0.72 if matched else 0.0
     plan = plan_query(query)
     if not plan.relations:
         return 0.0
@@ -161,18 +208,56 @@ def rank_anchor_hits(query, hits, limit):
     return _v722.rank_anchor_hits(query, hits, limit, planner=plan_query)
 
 
-def exact_anchor_terms(query: str) -> list[str]:
-    return _v723.exact_anchor_terms(query)
+def exact_anchor_terms(query: str, *, spans: list[str] | None = None) -> list[str]:
+    if not has_unicode_letters(query):
+        return _v723.exact_anchor_terms(query)
+    from mirix.services.graph_memory_manager_v7 import anchor_canonical_key
+
+    terms = [anchor_canonical_key(value) for value in (unicode_query_spans(query) if spans is None else spans)]
+    ascii_terms = _v723.exact_anchor_terms(query)
+    return list(dict.fromkeys(terms + ascii_terms + [anchor_canonical_key(term) for term in ascii_terms]))
+
+
+def anchor_mention_spans(query: str, name: str) -> list[tuple[int, int]]:
+    text, surface = normalized_text(query), normalized_text(name)
+    if not surface:
+        return []
+    if name.isascii():
+        def joins_word(char: str) -> bool:
+            return not has_han(char) and (char.isalnum() or char in "_-")
+
+        return [
+            (start, end)
+            for start, end in (m.span() for m in re.finditer(re.escape(surface), text))
+            if (start == 0 or not joins_word(text[start - 1]))
+            and (end == len(text) or not joins_word(text[end]))
+        ]
+    return list(literal_spans(text, surface))
 
 
 def query_mentions_anchor(query: str, name: str) -> bool:
+    if has_unicode_letters(query) or has_unicode_letters(name):
+        return bool(anchor_mention_spans(query, name))
     return _v723.query_mentions_anchor(query, name)
+
+
+def anchored_short_predicates(query: str, names: Iterable[str]) -> set[str]:
+    if not has_han(query):
+        return set()
+    text = normalized_text(query)
+    tails = {text[end:].lstrip() for name in names for _, end in anchor_mention_spans(query, name)}
+    return {
+        predicate for predicate, forms in _SHORT_HAN_PREDICATES.items()
+        if any(tail.startswith(forms) for tail in tails)
+    }
 
 
 def _canonical_role(role: object) -> str | None:
     raw = str(role or "").strip().lower().replace("-", "_")
     if not raw:
         return None
+    if raw in _HAN_ROLES:
+        return _HAN_ROLES[raw]
     for token in raw.split("_"):
         if token in _ROLE_TO_CLASS:
             return _ROLE_TO_CLASS[token]
@@ -269,6 +354,8 @@ def _expected_role(query: str, name: str, anchor_type: str, relation_spans) -> s
 def role_alignment_score(query: str, fact: Any, exact_anchor_ids: Iterable[str]) -> float:
     """Softly score explicit argument direction without trusting noisy roles blindly."""
 
+    if has_han(query):
+        return _han_role_alignment(query, fact, exact_anchor_ids)
     plan = plan_query(query)
     relation_spans = _relation_spans(query, plan)
     if not relation_spans:
@@ -309,6 +396,23 @@ def role_alignment_score(query: str, fact: Any, exact_anchor_ids: Iterable[str])
     return max(-0.70, min(0.60, score))
 
 
+def _han_role_alignment(query: str, fact: Any, exact_anchor_ids: Iterable[str]) -> float:
+    exact_ids = set(exact_anchor_ids)
+    text = normalized_text(query)
+    score = 0.0
+    for arg in getattr(fact, "args", ()) or ():
+        if str(arg.get("id")) not in exact_ids:
+            continue
+        span = literal_span(text, normalized_text(arg.get("name") or ""))
+        actual = _canonical_role(arg.get("role"))
+        if span and actual:
+            prefix = text[:span[0]].rstrip()
+            expected = _HAN_DIRECTIONS.get(prefix[-1:])
+            if expected:
+                score += 0.16 if actual == expected else -0.28
+    return max(-0.70, min(0.60, score))
+
+
 def _literal_map(fact: Any) -> dict[str, str]:
     return {
         str(key or "").strip().lower(): str(value or "").strip()
@@ -327,6 +431,9 @@ def _parse_time(value: object) -> datetime | None:
         return parsed.replace(tzinfo=parsed.tzinfo or timezone.utc).astimezone(timezone.utc)
     except ValueError:
         pass
+    if _HAN_DATE.fullmatch(raw):
+        dates = _explicit_dates(raw)
+        return dates[0] if dates else None
     year_match = re.search(r"\b((?:19|20)\d{2})\b", raw)
     if not year_match:
         return None
@@ -356,7 +463,8 @@ def temporal_state_score(query: str, fact: Any) -> float:
     dt, from_literal = _event_time(fact)
     score = 0.0
     if dt is not None and (plan.years or plan.months or plan.days):
-        matched = True
+        explicit_dates = _explicit_dates(query) if has_han(query) else []
+        matched = not explicit_dates or dt.date() in {value.date() for value in explicit_dates}
         if plan.years and dt.year not in plan.years:
             matched = False
         if plan.months and dt.month not in plan.months:
@@ -382,6 +490,9 @@ def temporal_state_score(query: str, fact: Any) -> float:
         pred_tokens & {"plan", "intend", "schedule", "want"}
     )
     query_planned = bool(set(_WORD_RE.findall((query or "").lower())) & _PLANNED_WORDS)
+    if has_han(query):
+        planned = planned or any(word in _HAN_PLANNED for word in status.split())
+        query_planned = query_planned or any(word in query for word in _HAN_PLANNED)
     if query_planned:
         score += 0.18 if planned else 0.0
     elif planned and plan.operator in {"count", "list_union", "temporal"}:
@@ -398,10 +509,11 @@ def rank_relation_facts(
     *,
     exact_anchor_ids: Iterable[str],
     limit: int | None = None,
+    short_predicates: Collection[str] = (),
 ) -> list[T]:
     plan = plan_query(query)
     exact_ids = {str(value) for value in exact_anchor_ids}
-    if plan.operator == "intersection":
+    if plan.operator == "intersection" and not has_unicode_letters(query):
         ranked = _v723.rank_relation_facts(
             query, facts, exact_anchor_ids=exact_ids, limit=len(facts)
         )
@@ -412,7 +524,8 @@ def rank_relation_facts(
             exact_anchor_ids=exact_ids,
             limit=len(facts),
             planner=plan_query,
-            predicate_scorer=predicate_match_score,
+            predicate_scorer=partial(predicate_match_score, short_predicates=short_predicates),
+            require_specific_support=not has_unicode_letters(query),
         )
 
     for fact in ranked:

@@ -17,13 +17,14 @@ tightens the ontology:
 
 from __future__ import annotations
 
-import re
 import asyncio
 import hashlib
 import json
+import re
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from typing import Any, Literal, Optional
+from unicodedata import category, normalize
 
 from mirix.log import get_logger
 from mirix.schemas.agent import AgentState
@@ -36,6 +37,7 @@ from mirix.services._graph_common import (
 )
 from mirix.services.lightrag_extractor import ExtractedEntity
 from mirix.services.memory_identity import NUMBER_TOKEN
+from mirix.services.unicode_search import has_unicode_letters
 from mirix.settings import settings
 
 logger = get_logger(__name__)
@@ -76,6 +78,10 @@ _GENERIC_SUFFIXES = (
 )
 
 _SPECIFIC_HINT_RE = re.compile(r"(\d|[A-Z][a-z]+(?:\s+[A-Z][a-z]+)+|['\u2019])")
+_CONCEPT_TYPES = {"concept", "method"}
+_GENERIC_ENTITY_TYPES = _CONCEPT_TYPES | {"other"}
+_CHINESE_GENERIC_NAMES = {"建议", "建議", "方法", "任务", "任務", "计划", "計畫", "計劃"}
+_MAX_COMPACT_CONCEPT_LETTERS = 24
 
 # Anchor merge key (A): collapses case / punctuation / word-order and
 # singular/plural so "Mobile App"/"Mobile Apps", "Flight"/"Flights",
@@ -101,8 +107,16 @@ def _singularize(token: str) -> str:
 
 
 def anchor_canonical_key(name: str) -> str:
-    """Canonical merge key for a V7 anchor name (see note above)."""
+    """Canonical merge key for a V7 anchor name."""
     lowered = (name or "").lower()
+    if any(not ch.isascii() and (ch.isalnum() or category(ch).startswith("M")) for ch in lowered):
+        # The English token rules would discard letters or reorder parts of a name.
+        key = " ".join(normalize("NFC", lowered).split())
+        if not any(ch.isalnum() for ch in key):
+            return ""
+        # Escape the frame identity delimiter without merging it with a literal escape.
+        return key.replace("%", "%25").replace("|", "%7c")
+
     numbers = NUMBER_TOKEN.findall(lowered)
     cleaned = re.sub(r"[^a-z0-9 ]", " ", NUMBER_TOKEN.sub(" ", lowered))
     tokens = {_singularize(t) for t in cleaned.split() if t and t not in _ANCHOR_STOPWORDS}
@@ -114,18 +128,28 @@ def anchor_canonical_key(name: str) -> str:
     return key
 
 
-# Canonical keys of dialogue-role names that must never become anchors — checked in
-# _select_anchors so it covers EVERY extractor path (LightRAG has no _NOISE filter of
-# its own). anchor_canonical_key folds case, articles and plurals, so "user" here
+# Legacy dialogue-role keys used by graph maintenance and ingestion.
+# anchor_canonical_key folds case, articles and plurals, so "user" here
 # blocks "User", "Users", "The User", "the users", ... in one entry.
 # NB: entries must be in the key's own form — canonical keys are SORTED token sets,
 # so the combined role is "assistant user" (never "user assistant"), and possessives
 # leave a stray "s" token ("User's" -> "s user") because the bare s survives
 # _singularize's length guard.
 _ROLE_NOISE_KEYS = {"user", "assistant", "assistant user", "s user", "assistant s"}
+# Keep new exclusions scoped to ingestion. Maintenance deletes matching old nodes.
+_INGEST_ROLE_NOISE_KEYS = _ROLE_NOISE_KEYS | {"用户", "用戶", "使用者", "助手", "助理"}
+_ROLE_QUOTE_PAIRS = {"“": "”", "‘": "’", "「": "」", "『": "』"}
 
 _PRED_COPULA = re.compile(r"^(is|are|was|were|be|been|being)\s+", re.I)
 
+
+def _ingest_anchor_key(clean_name: str) -> str:
+    key = anchor_canonical_key(clean_name)
+    role_key = key
+    if key and _ROLE_QUOTE_PAIRS.get(key[0]) == key[-1]:
+        # Ignore paired quotes only when checking for dialogue placeholders.
+        role_key = key[1:-1].strip()
+    return "" if role_key in _INGEST_ROLE_NOISE_KEYS else key
 
 
 def frame_identity(user_id: str, predicate: str, role_keys: list) -> str:
@@ -252,6 +276,7 @@ class V7GraphManager:
         # under archive/legacy_graph/ — both were superseded by direction D.)
         relations: list[tuple[str, str, str]] = []
         frames: list = []
+        aliases_by_key: dict[str, list[str]] = {}
         if entities is None:
             # v7.12: n-ary frames. One predicate, any number of typed args, with
             # dates/amounts kept as literals on the frame instead of polluting the
@@ -263,9 +288,16 @@ class V7GraphManager:
             relations = fres.as_relations()
             frames = fres.frames
             from mirix.services.entity_resolver import canonicalize_entities
-            rename = await canonicalize_entities(
-                entities, driver=driver, user_id=user_id, agent_state=agent_state)
+            # Exclude dialogue placeholders before the resolver can rename them.
+            resolvable = [entity for entity in entities if _ingest_anchor_key(self._clean_name(entity.name))]
+            rename = await canonicalize_entities(resolvable, driver=driver, user_id=user_id, agent_state=agent_state)
             if rename:
+                for alias, name in rename.items():
+                    if has_unicode_letters(alias) or has_unicode_letters(name):
+                        key = _ingest_anchor_key(self._clean_name(name))
+                        alias_name = self._clean_name(alias)
+                        if key and _ingest_anchor_key(alias_name) not in {"", key}:
+                            aliases_by_key.setdefault(key, []).append(alias_name)
                 relations = [(rename.get(a, a), r, rename.get(b, b)) for a, r, b in relations]
                 for fr in frames:
                     fr.args = [(role, rename.get(nm, nm)) for role, nm in fr.args]
@@ -286,6 +318,7 @@ class V7GraphManager:
             await self._upsert_anchors_and_edges(
                 driver,
                 anchors=candidates,
+                aliases_by_key=aliases_by_key,
                 source_kind=source_kind,
                 memory_ref_id=memory_ref_id,
                 memory_id=source_id,
@@ -319,16 +352,8 @@ class V7GraphManager:
         by_name: dict[str, V7AnchorCandidate] = {}
         for entity in entities:
             name = self._clean_name(entity.name)
-            nl = anchor_canonical_key(name)
-            if not name or not nl:
-                continue
-            # Dialogue roles must never anchor, regardless of which extractor produced
-            # them. The per-extractor _NOISE sets are surface-form blocklists and keep
-            # leaking variants ("Users" reached degree 1016 through triple extraction;
-            # LightRAG has no filter at all, so plain v7/v8 could mint the same hub).
-            # Gating on the canonical key here — the funnel every path goes through —
-            # is case/article/plural-insensitive by construction ("The Users" -> "user").
-            if nl in _ROLE_NOISE_KEYS:
+            nl = _ingest_anchor_key(name)
+            if not nl:
                 continue
             score = self._specificity_score(name, entity.entity_type or "Other")
             if score <= 0:
@@ -351,21 +376,30 @@ class V7GraphManager:
             return 0.0
         if any(nl.endswith(suffix) for suffix in _GENERIC_SUFFIXES):
             return 0.0
-        if len(nl) < 3:
+        type_norm = entity_type.strip().lower()
+        if type_norm in _GENERIC_ENTITY_TYPES and nl in _CHINESE_GENERIC_NAMES:
+            return 0.0
+        words = nl.split()
+        letters = "".join(ch for ch in nl if ch.isalpha()) if len(words) == 1 and not nl.isascii() else ""
+        # Count uncased letters so compact names can include cased acronyms.
+        compact_with_uncased_letters = sum(1 for ch in letters if ch.lower() == ch.upper()) >= 2
+        if len(nl) < 3 and not compact_with_uncased_letters:
+            return 0.0
+        compact_concept = compact_with_uncased_letters and type_norm in _CONCEPT_TYPES
+        # A whole unsegmented clause also looks like one word to split().
+        if compact_concept and len(letters) > _MAX_COMPACT_CONCEPT_LETTERS:
             return 0.0
 
         score = 0.0
-        type_norm = entity_type.strip().lower()
         if type_norm in {"person", "location", "organization", "event"}:
             score += 4.0
         elif type_norm in {"content", "object"}:
             score += 3.0
-        elif type_norm in {"concept", "method"}:
+        elif type_norm in _CONCEPT_TYPES:
             score += 1.0
         else:
             score += 0.5
 
-        words = nl.split()
         if len(words) >= 2:
             score += 1.5
         if len(words) >= 3:
@@ -378,7 +412,7 @@ class V7GraphManager:
             score += 0.5
         if len(words) == 1 and name[:1].isupper() and len(nl) >= 4:
             score += 2.5
-        if len(words) == 1 and type_norm in {"concept", "method", "other"} and score < 3.0:
+        if len(words) == 1 and type_norm in _GENERIC_ENTITY_TYPES and score < 3.0 and not compact_concept:
             return 0.0
         return score
 
@@ -393,6 +427,7 @@ class V7GraphManager:
         driver,
         *,
         anchors: list[V7AnchorCandidate],
+        aliases_by_key: dict[str, list[str]] | None = None,
         source_kind: SourceKind,
         memory_ref_id: str,
         memory_id: str,
@@ -414,6 +449,7 @@ class V7GraphManager:
                 "anchor_type": a.anchor_type,
                 "score": a.score,
                 "name_embedding": emb_by_lower.get(a.name_lower),
+                "aliases": (aliases_by_key or {}).get(a.name_lower, []),
             }
             for a in anchors
         ]
@@ -447,6 +483,9 @@ class V7GraphManager:
                 SET a.updated_at = $now,
                     a.admission_score = row.score,
                     a.mention_count = coalesce(a.mention_count, 0) + 1
+                FOREACH (_ IN CASE WHEN size(row.aliases) > 0 THEN [1] ELSE [] END |
+                    SET a.aliases = reduce(aliases = coalesce(a.aliases, []), alias IN row.aliases |
+                        CASE WHEN alias IN aliases THEN aliases ELSE aliases + alias END))
                 WITH a, row
                 CALL (a, row) {
                     WITH a, row WHERE row.name_embedding IS NOT NULL
@@ -504,7 +543,7 @@ class V7GraphManager:
             arms = []
             arm_seen: set[tuple[str, str]] = set()
             for arg_role, name in getattr(fr, "args", []):
-                key = anchor_canonical_key(self._clean_name(name))
+                key = _ingest_anchor_key(self._clean_name(name))
                 if not key or (arg_role, key) in arm_seen:
                     continue
                 arm_seen.add((arg_role, key))

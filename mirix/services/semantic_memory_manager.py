@@ -21,6 +21,8 @@ from mirix.schemas.semantic_memory import (
     SemanticMemoryItemUpdate,
 )
 from mirix.schemas.user import User as PydanticUser
+from mirix.services import han_keyword_search as han_search
+from mirix.services.unicode_search import has_han
 from mirix.services.memory_identity import NUMBER_PATTERN
 from mirix.services.utils import build_query, update_timezone
 from mirix.settings import settings
@@ -245,6 +247,8 @@ class SemanticMemoryManager:
 
         from mirix.database.filter_tags_query import build_filter_tags_raw_sql
 
+        han_terms = han_search.query_terms(query_text) if has_han(query_text) else None
+
         # Clean and prepare the search query
         cleaned_query = self._clean_text_for_search(query_text)
         if not cleaned_query.strip():
@@ -267,7 +271,7 @@ class SemanticMemoryManager:
                 else:
                     tsquery_parts.append(f"'{escaped_word}'")
 
-        if not tsquery_parts:
+        if not tsquery_parts and not han_terms:
             return []
 
         # Use AND logic for multiple terms to find more relevant documents
@@ -276,7 +280,7 @@ class SemanticMemoryManager:
             tsquery_string_and = " & ".join(tsquery_parts)  # AND logic for precision
             tsquery_string_or = " | ".join(tsquery_parts)  # OR logic for recall
         else:
-            tsquery_string_and = tsquery_string_or = tsquery_parts[0]
+            tsquery_string_and = tsquery_string_or = next(iter(tsquery_parts), "")
 
         # Determine which field to search based on search_field
         if search_field == "name":
@@ -304,10 +308,19 @@ class SemanticMemoryManager:
                 setweight(to_tsvector('english', coalesce(source, '')), 'D'),
                 to_tsquery('english', :tsquery), 32)"""
 
+        ts_config = "english"
+        if han_terms is not None:
+            if not han_terms:
+                return []
+            tsquery_string_and = han_search.tsquery(han_terms, "&")
+            tsquery_string_or = han_search.tsquery(han_terms, "|")
+            tsvector_sql, rank_sql = han_search.pg_fulltext(search_field, ('name', 'summary', 'details', 'source'))
+            ts_config = "simple"
+
         # Build WHERE clauses dynamically
         where_clauses = [
             "is_deleted = false",
-            f"{tsvector_sql} @@ to_tsquery('english', :tsquery)",
+            f"{tsvector_sql} @@ to_tsquery('{ts_config}', :tsquery)",
             "user_id = :user_id",
         ]
         query_params = {
@@ -315,12 +328,17 @@ class SemanticMemoryManager:
             "user_id": user_id,
             "limit_val": limit or 50,
         }
+        if han_terms:
+            query_params.update(han_search.pg_query_params(query_text, han_terms))
 
         ft_clauses, ft_params = build_filter_tags_raw_sql(filter_tags, scopes=scopes)
         where_clauses.extend(ft_clauses)
         query_params.update(ft_params)
 
         where_clause = " AND ".join(where_clauses)
+        # Raw partial rows need the non-nullable provenance fields when native
+        # Han ranking succeeds (the ILIKE fallback selected them already).
+        provenance = "source_refs, prior_values," if han_terms else ""
 
         # Try AND query first for more precise results
         try:
@@ -330,7 +348,7 @@ class SemanticMemoryManager:
                     id, created_at, name, summary, details, source,
                     name_embedding, summary_embedding, details_embedding, embedding_config,
                     organization_id, last_modify, user_id,
-                    {rank_sql} as rank_score
+                    {provenance} {rank_sql} as rank_score
                 FROM semantic_memory
                 WHERE {where_clause}
                 ORDER BY rank_score DESC, created_at DESC
@@ -342,7 +360,7 @@ class SemanticMemoryManager:
             results = result.all()
 
             # If AND query returns sufficient results, use them
-            if len(results) >= min(limit or 10, 10):
+            if len(results) >= min(limit or 10, 10) or (han_terms and (results or len(han_terms) == 1)):
                 semantic_items = []
                 for row in results:
                     data = dict(row._mapping)
@@ -350,7 +368,7 @@ class SemanticMemoryManager:
                     data.pop("rank_score", None)
 
                     # Parse JSON fields that are returned as strings from raw SQL
-                    json_fields = ["last_modify", "embedding_config"]
+                    json_fields = ["last_modify", "embedding_config", "source_refs", "prior_values"]
                     for field in json_fields:
                         if field in data and isinstance(data[field], str):
                             try:
@@ -387,7 +405,7 @@ class SemanticMemoryManager:
                     id, created_at, name, summary, details, source,
                     name_embedding, summary_embedding, details_embedding, embedding_config,
                     organization_id, last_modify, user_id,
-                    {rank_sql} as rank_score
+                    {provenance} {rank_sql} as rank_score
                 FROM semantic_memory
                 WHERE {where_clause}
                 ORDER BY rank_score DESC, created_at DESC
@@ -404,7 +422,7 @@ class SemanticMemoryManager:
                 data.pop("rank_score", None)
 
                 # Parse JSON fields that are returned as strings from raw SQL
-                json_fields = ["last_modify", "embedding_config"]
+                json_fields = ["last_modify", "embedding_config", "source_refs", "prior_values"]
                 for field in json_fields:
                     if field in data and isinstance(data[field], str):
                         try:
@@ -739,7 +757,7 @@ class SemanticMemoryManager:
 
         redis_client = get_redis_client()
 
-        if use_cache and redis_client:
+        if use_cache and redis_client and not (search_method == "bm25" and has_han(query)):
             try:
                 # Case 1: No query - get recent items (regardless of search_method)
                 if is_empty_query:
@@ -966,6 +984,13 @@ class SemanticMemoryManager:
 
                         if not all_items:
                             return []
+
+                        if has_han(query):
+                            documents = [
+                                (getattr(item, search_field) or "") if search_field in ('name', 'summary', 'details', 'source') else (item.name or "")
+                                for item in all_items
+                            ]
+                            return [all_items[index].to_pydantic() for index in han_search.rank_documents(documents, query, limit)]
 
                         # Prepare documents for BM25
                         documents = []
@@ -1628,7 +1653,7 @@ class SemanticMemoryManager:
 
         redis_client = get_redis_client()
 
-        if use_cache and redis_client:
+        if use_cache and redis_client and not (search_method == "bm25" and has_han(query)):
             try:
                 if not query or query == "":
                     results = await redis_client.search_recent_by_org(
@@ -1765,11 +1790,16 @@ class SemanticMemoryManager:
                 else:
                     text_field = SemanticMemoryItem.details
 
-                tsquery = func.plainto_tsquery("english", query)
-                tsvector = func.to_tsvector("english", text_field)
-                rank = func.ts_rank_cd(tsvector, tsquery).label("rank")
+                if has_han(query):
+                    if not settings.mirix_pg_uri_no_default:
+                        return await han_search.sqlite_keyword_rows(session, base_query, text_field.key, query, limit)
+                    base_query = han_search.pg_keyword_order(base_query, text_field, query)
+                else:
+                    tsquery = func.plainto_tsquery("english", query)
+                    tsvector = func.to_tsvector("english", text_field)
+                    rank = func.ts_rank_cd(tsvector, tsquery).label("rank")
 
-                base_query = base_query.add_columns(rank).where(tsvector.op("@@")(tsquery)).order_by(rank.desc())
+                    base_query = base_query.add_columns(rank).where(tsvector.op("@@")(tsquery)).order_by(rank.desc())
 
             if limit:
                 base_query = base_query.limit(limit)

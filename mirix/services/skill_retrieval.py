@@ -93,20 +93,26 @@ from sqlalchemy import (
     cast,
     func,
     literal,
+    literal_column,
     null,
     select,
     text,
     true,
 )
-from sqlalchemy.dialects.postgresql import ARRAY, TSQUERY, aggregate_order_by
+from sqlalchemy.dialects.postgresql import ARRAY, TSQUERY, TSVECTOR, aggregate_order_by
 from sqlalchemy.orm import lazyload
 
 from mirix import constants
 from mirix.constants import MAX_EMBEDDING_DIM
 from mirix.database.filter_tags_query import apply_filter_tags_sqlalchemy
 from mirix.log import get_logger
-from mirix.orm.procedural_memory import ProceduralMemoryItem
+from mirix.orm.procedural_memory import (
+    RETRIEVAL_TSV_TRIGGERS_TEXT,
+    ProceduralMemoryItem,
+)
+from mirix.services import han_keyword_search as han_search
 from mirix.services.retry_policy import retry_call
+from mirix.services.unicode_search import has_han, word_tokens
 
 logger = get_logger(__name__)
 
@@ -446,14 +452,20 @@ class SkillRetrievalResult:
 # --------------------------------------------------------------------------- #
 
 
-def tokenize(value: Optional[str]) -> List[str]:
+def tokenize(
+    value: Optional[str], *, segment_han: bool = False, han_unigrams: bool = False,
+) -> List[str]:
     """The SQLite path's tokenizer: lower case, runs of letters and digits,
     English stop words dropped. No stemming."""
     if not value:
         return []
+    tokens = (
+        word_tokens(str(value), han_unigrams=han_unigrams)
+        if segment_han else _TOKEN_PATTERN.findall(str(value).lower())
+    )
     return [
         token
-        for token in _TOKEN_PATTERN.findall(str(value).lower())
+        for token in tokens
         if token not in _ENGLISH_STOP_WORDS
     ]
 
@@ -477,6 +489,9 @@ def cap_query_terms(
 
 def weighted_term_frequencies(
     weighted_texts: Iterable[Tuple[Optional[str], float]],
+    *,
+    segment_han: bool = False,
+    han_unigrams: bool = False,
 ) -> Tuple[Dict[str, float], float]:
     """(term -> weighted frequency, document length) of texts whose every token
     position counts its text's weight — the Python twin of the Postgres
@@ -484,7 +499,7 @@ def weighted_term_frequencies(
     frequencies: Dict[str, float] = {}
     length = 0.0
     for value, weight in weighted_texts:
-        for token in tokenize(value):
+        for token in tokenize(value, segment_han=segment_han, han_unigrams=han_unigrams):
             frequencies[token] = frequencies.get(token, 0.0) + weight
             length += weight
     return frequencies, length
@@ -836,8 +851,7 @@ def _positions_weight_sql(weights):
 class _PostgresExpressions:
     """Correlated expressions over a skill row's ``retrieval_tsv``."""
 
-    def __init__(self, query_terms: Sequence[str]):
-        tsv = ProceduralMemoryItem.retrieval_tsv
+    def __init__(self, query_terms: Sequence[str], tsv):
         lexemes = (
             func.unnest(tsv).table_valued("lexeme", "positions", "weights").alias("tl")
         )
@@ -907,8 +921,14 @@ async def _read_postgres(
     await session.connection(execution_options={"isolation_level": "REPEATABLE READ"})
     query_terms: List[str] = []
     dropped = 0
-    if query:
-        # In the order they first appear in the query (positions[1]), capped.
+    pm = ProceduralMemoryItem
+    source = pm
+    candidate_id, vector = pm.id, pm.retrieval_embedding
+    tsv = pm.retrieval_tsv
+    segment_han = has_han(query)
+    if segment_han:
+        query_terms, dropped = cap_query_terms(han_search.query_terms(query, limit=None))
+    elif query:
         rows = await session.execute(
             text(
                 "SELECT lexeme FROM unnest(to_tsvector('english', :query)) "
@@ -917,11 +937,9 @@ async def _read_postgres(
             {"query": query},
         )
         query_terms, dropped = cap_query_terms(str(r[0]) for r in rows)
-    pm = ProceduralMemoryItem
-    expr = _PostgresExpressions(query_terms)
     n_docs = int(
         (
-            await session.execute(filters(select(func.count()).select_from(pm)))
+            await session.execute(filters(select(func.count()).select_from(source)))
         ).scalar_one()
     )
     if n_docs == 0:
@@ -933,25 +951,44 @@ async def _read_postgres(
             query_terms_dropped=dropped,
         )
 
+    scoped_query = filters
+    if segment_han and query_terms:
+        han_unigrams = han_search.is_single_han_keyword(query)
+        han_vector = " || ".join(
+            f"setweight({han_search.pg_vector(column, han_unigrams=han_unigrams)}, '{weight}')"
+            for column, weight in (("name", "A"), (RETRIEVAL_TSV_TRIGGERS_TEXT, "A"), ("description", "B"))
+        )
+        # Evaluate the Unicode document expression once per scoped candidate in
+        # each ranking statement. The persisted English vector remains intact.
+        source = filters(select(candidate_id, vector, literal_column(han_vector, TSVECTOR).label("han_tsv")))
+        source = source.cte("han_skills").prefix_with("MATERIALIZED")
+        candidate_id, vector, tsv = source.c.id, source.c.retrieval_embedding, source.c.han_tsv
+
+        def already_scoped(stmt):
+            return stmt
+
+        scoped_query = already_scoped
+    expr = _PostgresExpressions(query_terms, tsv)
+
     vector_columns = []
     if query_vector is not None:
         vector_columns.append(
-            (1 - pm.retrieval_embedding.cosine_distance(query_vector)).label("cosine")
+            (1 - vector.cosine_distance(query_vector)).label("cosine")
         )
-    has_vector = pm.retrieval_embedding.is_not(None).label("has_vector")
+    has_vector = vector.is_not(None).label("has_vector")
     prefiltered = bool(query_terms) and n_docs > max_docs
 
     if not prefiltered:
-        stmt = filters(
+        stmt = scoped_query(
             select(
-                pm.id,
+                candidate_id,
                 expr.doc_len.label("doc_len"),
                 expr.tf_terms.label("tf_terms"),
                 expr.tf_values.label("tf_values"),
                 has_vector,
                 *vector_columns,
             )
-        ).order_by(pm.id)
+        ).order_by(candidate_id)
         rows = (await session.execute(stmt)).mappings().all()
         corpus = await asyncio.to_thread(_postgres_corpus, rows, query_terms)
         corpus.query_terms_dropped = dropped
@@ -960,19 +997,19 @@ async def _read_postgres(
     # Above max_docs: N, df and the length sum over EVERY candidate, in SQL...
     totals = (
         await session.execute(
-            filters(
+            scoped_query(
                 select(
                     func.count(),
                     func.coalesce(func.sum(expr.doc_len), literal(0.0, Float)),
-                ).select_from(pm)
+                ).select_from(source)
             )
         )
     ).one()
     n_all, length_sum = int(totals[0]), float(totals[1] or 0.0)
     df_rows = await session.execute(
-        filters(
+        scoped_query(
             select(expr.lexemes.c.lexeme, func.count())
-            .select_from(pm)
+            .select_from(source)
             .join(expr.lexemes, true())
             .where(expr.lexemes.c.lexeme == any_(expr.terms))
             .group_by(expr.lexemes.c.lexeme)
@@ -985,19 +1022,19 @@ async def _read_postgres(
     )
     # ...but only the candidates holding a query term are scored (GIN)...
     scored_rows = await session.execute(
-        filters(
+        scoped_query(
             select(
-                pm.id,
+                candidate_id,
                 expr.doc_len.label("doc_len"),
                 expr.tf_terms.label("tf_terms"),
                 expr.tf_values.label("tf_values"),
-            ).where(pm.retrieval_tsv.op("@@")(expr.any_term))
+            ).where(tsv.op("@@")(expr.any_term))
         )
     )
     scored = scored_rows.mappings().all()
     # ...and every candidate still gets its cosine.
     lane_rows = await session.execute(
-        filters(select(pm.id, has_vector, *vector_columns)).order_by(pm.id)
+        scoped_query(select(candidate_id, has_vector, *vector_columns)).order_by(candidate_id)
     )
     lanes = lane_rows.mappings().all()
     corpus = await asyncio.to_thread(
@@ -1061,13 +1098,19 @@ def _sqlite_corpus(
     rows: Sequence[Any], query: str, query_vector: Optional[List[float]]
 ) -> _Corpus:
     """The SQLite corpus: Python tokens and cosines (runs off the event loop)."""
-    query_terms, dropped = cap_query_terms(tokenize(query))
+    segment_han = has_han(query)
+    han_unigrams = han_search.is_single_han_keyword(query)
+    query_terms, dropped = cap_query_terms(
+        han_search.query_terms(query, limit=None) if segment_han else tokenize(query)
+    )
     q = np.asarray(query_vector, dtype=np.float64) if query_vector is not None else None
     q_norm = float(np.linalg.norm(q)) if q is not None else 0.0
     candidates = []
     for row in rows:
         term_freqs, doc_len = weighted_term_frequencies(
-            skill_weighted_texts(row.name, row.triggers, row.description)
+            skill_weighted_texts(row.name, row.triggers, row.description),
+            segment_han=segment_han,
+            han_unigrams=han_unigrams,
         )
         vector = row.retrieval_embedding
         candidates.append(
