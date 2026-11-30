@@ -325,6 +325,7 @@ def rank_relation_facts(
     limit: int | None = None,
     planner=plan_query,
     predicate_scorer=None,
+    require_specific_support: bool = True,
 ) -> list[T]:
     """Rank bounded adjacent facts with generic relation and qualifier coverage."""
 
@@ -428,7 +429,7 @@ def rank_relation_facts(
     # opened the correct person hub but the wrong fact lane (for example shoes +
     # use(...) returning pottery facts). Surface no graph facts in that case; the
     # exact anchor still supplies its bounded PG citations as the recall fallback.
-    if specific_constraints and scored and max(item[3] for item in scored) == 0:
+    if require_specific_support and specific_constraints and scored and max(item[3] for item in scored) == 0:
         return []
     scored.sort(
         key=lambda item: (item[0], item[1], item[2], item[3], item[4]),

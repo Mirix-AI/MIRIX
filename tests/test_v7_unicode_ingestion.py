@@ -103,6 +103,9 @@ async def test_unicode_frames_share_anchor_keys_after_entity_resolution(monkeypa
     anchor_write, frame_write = [call.kwargs for call in session.run.await_args_list if "rows" in call.kwargs]
     keys = {row["name_lower"] for row in anchor_write["rows"]}
     assert keys == {"青岚7号", "白汀7号实验平台"}
+    assert {row["name_lower"]: row["aliases"] for row in anchor_write["rows"]} == {
+        "青岚7号": [], "白汀7号实验平台": ["白汀7号"],
+    }
     assert anchor_write["memory_id"] == frame_write["mid"] == "synthetic-source"
     [frame] = frame_write["rows"]
     assert frame["arms"] == [{"role": "agent", "k": "青岚7号"}, {"role": "companion", "k": "白汀7号实验平台"}]

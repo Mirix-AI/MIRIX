@@ -21,6 +21,7 @@ from mirix.log import get_logger
 from mirix.schemas.agent import AgentState
 from mirix.services._graph_common import embed_batch
 from mirix.services import retrieval_policy_v724 as _policy
+from mirix.services.unicode_search import has_unicode_letters, unicode_query_spans
 from mirix.settings import settings
 
 logger = get_logger(__name__)
@@ -47,6 +48,7 @@ PG_EXPAND_MAX_CHUNK_SHARE = 0.90
 # bounds the work when a user genuinely owns fewer than top_k anchors.
 ANCHOR_OVERFETCH_STEPS = (1, 8, 40)
 ANCHOR_OVERFETCH_CAP = 2000
+EXACT_UNICODE_SEED_CAP = 8
 
 
 def _add_unique(target: list[str], values) -> None:
@@ -69,6 +71,7 @@ class V7AnchorHit:
     degree: int = 0
     predicates: list[str] = field(default_factory=list)
     policy_score: Optional[float] = None
+    aliases: list[str] = field(default_factory=list)
 
 
 @dataclass
@@ -138,36 +141,48 @@ class V7Retriever:
 
         embs = await embed_batch([query], agent_state)
         q_emb = embs[0] if embs else None
-        if q_emb is None:
+        unicode_query = has_unicode_letters(query)
+        if q_emb is None and not unicode_query:
             return [], [], []
 
-        vector_anchors = await self._search_anchors(
-            driver, user_id, q_emb, top_k, query=query
+        vector_anchors = (
+            await self._search_anchors(driver, user_id, q_emb, top_k, query=query)
+            if q_emb is not None else []
         )
-        exact_anchors: list[V7AnchorHit] = []
         relation_rows: list[V7MemoryRow] = []
         relation_memory_ids: list[str] = []
-        query_plan = None
-        _pol = _policy
-        plan_query = getattr(_pol, "plan_query")
-        rank_anchor_hits = getattr(_pol, "rank_anchor_hits")
-
-        query_plan = plan_query(query)
-        if query_plan.is_relation_query:
+        query_plan = _policy.plan_query(query)
+        spans = unicode_query_spans(query) if unicode_query else []
+        anchors = vector_anchors
+        if unicode_query:
+            exact_anchors = await self._search_exact_anchors(driver, user_id, query, spans=spans)
+            by_id = {hit.id: hit for hit in exact_anchors}
+            for hit in vector_anchors:
+                if any(_policy.query_mentions_anchor(query, alias) for alias in hit.aliases):
+                    by_id.setdefault(hit.id, hit)
+            exact_anchors = list(by_id.values())[:EXACT_UNICODE_SEED_CAP]
+            # A literal name is independent of the quality or availability of
+            # the query vector. Keep remaining slots for the ordinary graph lane.
+            exact_ids = {hit.id for hit in exact_anchors}
+            anchors = (exact_anchors + [hit for hit in vector_anchors if hit.id not in exact_ids])[:top_k]
+        elif query_plan.is_relation_query:
             exact_anchors = await self._search_exact_anchors(driver, user_id, query)
             by_id = {hit.id: hit for hit in vector_anchors}
             for hit in exact_anchors:
                 by_id[hit.id] = hit
-            anchors = rank_anchor_hits(query, list(by_id.values()), top_k)
+            anchors = _policy.rank_anchor_hits(query, list(by_id.values()), top_k)
+        else:
+            exact_anchors = []
+
+        if exact_anchors and (query_plan.is_relation_query or unicode_query):
             relation_rows, relation_memory_ids = await self._collect_relation_facts(
                 driver,
                 user_id=user_id,
                 query=query,
                 exact_anchors=exact_anchors,
                 limit=query_plan.relation_quota,
+                unicode_terms=spans,
             )
-        else:
-            anchors = vector_anchors
         if not anchors:
             return anchors, [], []
 
@@ -365,7 +380,7 @@ class V7Retriever:
         YIELD node AS a, score AS sim
         WHERE a.user_id = $user_id
         RETURN a.id AS id, a.name AS name, a.anchor_type AS anchor_type,
-               sim AS sim, 0 AS degree, [] AS predicates
+               sim AS sim, 0 AS degree, [] AS predicates, coalesce(a.aliases, []) AS aliases
         ORDER BY sim DESC
         LIMIT $candidate_k
         """
@@ -384,6 +399,7 @@ class V7Retriever:
                         cosine=float(rec["sim"] or 0.0),
                         degree=int(rec["degree"] or 0),
                         predicates=[str(p) for p in (rec["predicates"] or []) if p],
+                        aliases=list(rec.get("aliases") or []),
                     )
                     async for rec in result
                 ]
@@ -401,42 +417,88 @@ class V7Retriever:
 
     async def _search_exact_anchors(
         self, driver, user_id: str, query: str, *, limit: int = 16,
+        spans: list[str] | None = None,
     ) -> list[V7AnchorHit]:
-        """Indexed exact query-name lookups used by v7.21+ relation lanes."""
+        """Start with indexed exact keys; use stored aliases on an exact miss."""
 
-        _pol = _policy
-        exact_anchor_terms = getattr(_pol, "exact_anchor_terms")
-
-        names = exact_anchor_terms(query)
+        unicode_query = has_unicode_letters(query)
+        if unicode_query and spans is None:
+            spans = unicode_query_spans(query)
+        names = _policy.exact_anchor_terms(query, spans=spans)
         if not names:
             return []
-        cypher = """
+        canonical_match = """
         UNWIND $names AS nl
         MATCH (a:V7Anchor {user_id: $user_id, name_lower: nl})
+        """
+        projection = """
+        WITH DISTINCT a
         OPTIONAL MATCH (a)<-[:V7_FACT_ARG]-(f:V7Fact)
         WITH a, count(DISTINCT f) AS degree,
              collect(DISTINCT f.predicate)[..24] AS predicates
         RETURN a.id AS id, a.name AS name, a.anchor_type AS anchor_type,
-               degree AS degree, predicates AS predicates
-        ORDER BY CASE WHEN toLower(a.anchor_type) = 'person' THEN 0 ELSE 1 END,
-                 size(a.name_lower) DESC
+               degree AS degree, predicates AS predicates, coalesce(a.aliases, []) AS aliases
+        ORDER BY CASE WHEN $unicode THEN 0 WHEN toLower(a.anchor_type) = 'person' THEN 0 ELSE 1 END,
+                 size(a.name_lower) DESC, CASE WHEN $unicode THEN a.name_lower ELSE '' END
         LIMIT $limit
         """
         async with driver.session(database=settings.neo4j_database) as session:
             result = await session.run(
-                cypher, names=names, user_id=user_id, limit=limit,
+                canonical_match + projection,
+                names=names, user_id=user_id, limit=limit, unicode=unicode_query,
             )
-            return [
-                V7AnchorHit(
-                    id=rec["id"],
-                    name=rec["name"] or "",
-                    anchor_type=rec["anchor_type"] or "Other",
-                    cosine=1.0,
-                    degree=int(rec["degree"] or 0),
-                    predicates=[str(p) for p in (rec["predicates"] or []) if p],
-                )
-                async for rec in result
-            ]
+            hits = await self._read_exact_hits(result)
+            if not unicode_query:
+                return hits
+            hits = self._match_unicode_anchors(query, hits)
+            if hits or not spans:
+                return hits
+            # Array membership is not indexed. Reuse the composite range index
+            # to restrict the fallback to this user's anchors, and do not run
+            # it for queries already seeded by a canonical hit.
+            alias_match = """
+            MATCH (a:V7Anchor {user_id: $user_id})
+            WHERE a.name_lower IS NOT NULL AND
+                  any(alias IN a.aliases WHERE normalize(toLower(alias)) IN $spans)
+            """
+            result = await session.run(
+                alias_match + projection,
+                spans=spans, user_id=user_id, limit=limit, unicode=True,
+            )
+            return self._match_unicode_anchors(query, await self._read_exact_hits(result), aliases=True)
+
+    @staticmethod
+    def _match_unicode_anchors(query: str, hits: list[V7AnchorHit], *, aliases: bool = False) -> list[V7AnchorHit]:
+        # Prefer a full mixed name to an anchor for a subspan of the same mention.
+        # A separate mention elsewhere still qualifies that shorter anchor.
+        mentions = []
+        for hit in hits:
+            names = hit.aliases if aliases else [hit.name]
+            for name in names:
+                mentions.extend((start, end, hit) for start, end in _policy.anchor_mention_spans(query, name))
+        covered: list[tuple[int, int]] = []
+        selected: dict[str, V7AnchorHit] = {}
+        for start, end, hit in sorted(mentions, key=lambda item: (item[0] - item[1], item[0])):
+            if not any(left <= start and end <= right for left, right in covered):
+                selected[hit.id] = hit
+                covered.append((start, end))
+        return list(selected.values())
+
+
+    @staticmethod
+    async def _read_exact_hits(result) -> list[V7AnchorHit]:
+        return [
+            V7AnchorHit(
+                id=rec["id"],
+                name=rec["name"] or "",
+                anchor_type=rec["anchor_type"] or "Other",
+                cosine=1.0,
+                degree=int(rec["degree"] or 0),
+                predicates=[str(p) for p in (rec["predicates"] or []) if p],
+                aliases=list(rec.get("aliases") or []),
+            )
+            async for rec in result
+        ]
 
     async def _collect_relation_facts(
         self,
@@ -446,6 +508,7 @@ class V7Retriever:
         query: str,
         exact_anchors: list[V7AnchorHit],
         limit: int = 8,
+        unicode_terms: list[str] | None = None,
     ) -> tuple[list[V7MemoryRow], list[str]]:
         """Return top adjacent facts and the PG citations they prioritize.
 
@@ -459,7 +522,7 @@ class V7Retriever:
         rank_relation_facts = getattr(_pol, "rank_relation_facts")
 
         hints = predicate_hints(query)
-        if not exact_anchors or not hints:
+        if not exact_anchors or (not hints and not unicode_terms):
             return [], []
         anchor_ids = [hit.id for hit in exact_anchors]
         cypher = """
@@ -469,6 +532,7 @@ class V7Retriever:
         WHERE any(token IN split(
                     replace(replace(toLower(f.predicate), '_', ' '), '-', ' '), ' ')
                   WHERE token IN $predicate_hints)
+           OR normalize(toLower(f.predicate)) IN $unicode_terms
         WITH DISTINCT f
         // Deterministic truncation. This LIMIT had no ORDER BY, so WHICH facts
         // survived the cap depended on Neo4j's traversal order — meaning any change
@@ -495,6 +559,7 @@ class V7Retriever:
                 anchor_ids=anchor_ids,
                 user_id=user_id,
                 predicate_hints=hints,
+                unicode_terms=unicode_terms or [],
                 fact_cap=240,
             )
             async for rec in result:
@@ -534,7 +599,9 @@ class V7Retriever:
             hit.id for hit in exact_anchors
             if hit.anchor_type.lower() != "person"
             and hit.name.strip().lower() not in generic_categories
-            and query_mentions_anchor(query, hit.name)
+            and (query_mentions_anchor(query, hit.name) or (
+                unicode_terms and any(query_mentions_anchor(query, alias) for alias in hit.aliases)
+            ))
         }
         if required_context_ids:
             candidates = [

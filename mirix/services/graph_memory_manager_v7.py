@@ -37,6 +37,7 @@ from mirix.services._graph_common import (
 )
 from mirix.services.lightrag_extractor import ExtractedEntity
 from mirix.services.memory_identity import NUMBER_TOKEN
+from mirix.services.unicode_search import has_unicode_letters
 from mirix.settings import settings
 
 logger = get_logger(__name__)
@@ -275,6 +276,7 @@ class V7GraphManager:
         # under archive/legacy_graph/ — both were superseded by direction D.)
         relations: list[tuple[str, str, str]] = []
         frames: list = []
+        aliases_by_key: dict[str, list[str]] = {}
         if entities is None:
             # v7.12: n-ary frames. One predicate, any number of typed args, with
             # dates/amounts kept as literals on the frame instead of polluting the
@@ -290,6 +292,12 @@ class V7GraphManager:
             resolvable = [entity for entity in entities if _ingest_anchor_key(self._clean_name(entity.name))]
             rename = await canonicalize_entities(resolvable, driver=driver, user_id=user_id, agent_state=agent_state)
             if rename:
+                for alias, name in rename.items():
+                    if has_unicode_letters(alias) or has_unicode_letters(name):
+                        key = _ingest_anchor_key(self._clean_name(name))
+                        alias_name = self._clean_name(alias)
+                        if key and _ingest_anchor_key(alias_name) not in {"", key}:
+                            aliases_by_key.setdefault(key, []).append(alias_name)
                 relations = [(rename.get(a, a), r, rename.get(b, b)) for a, r, b in relations]
                 for fr in frames:
                     fr.args = [(role, rename.get(nm, nm)) for role, nm in fr.args]
@@ -310,6 +318,7 @@ class V7GraphManager:
             await self._upsert_anchors_and_edges(
                 driver,
                 anchors=candidates,
+                aliases_by_key=aliases_by_key,
                 source_kind=source_kind,
                 memory_ref_id=memory_ref_id,
                 memory_id=source_id,
@@ -418,6 +427,7 @@ class V7GraphManager:
         driver,
         *,
         anchors: list[V7AnchorCandidate],
+        aliases_by_key: dict[str, list[str]] | None = None,
         source_kind: SourceKind,
         memory_ref_id: str,
         memory_id: str,
@@ -439,6 +449,7 @@ class V7GraphManager:
                 "anchor_type": a.anchor_type,
                 "score": a.score,
                 "name_embedding": emb_by_lower.get(a.name_lower),
+                "aliases": (aliases_by_key or {}).get(a.name_lower, []),
             }
             for a in anchors
         ]
@@ -472,6 +483,9 @@ class V7GraphManager:
                 SET a.updated_at = $now,
                     a.admission_score = row.score,
                     a.mention_count = coalesce(a.mention_count, 0) + 1
+                FOREACH (_ IN CASE WHEN size(row.aliases) > 0 THEN [1] ELSE [] END |
+                    SET a.aliases = reduce(aliases = coalesce(a.aliases, []), alias IN row.aliases |
+                        CASE WHEN alias IN aliases THEN aliases ELSE aliases + alias END))
                 WITH a, row
                 CALL (a, row) {
                     WITH a, row WHERE row.name_embedding IS NOT NULL
