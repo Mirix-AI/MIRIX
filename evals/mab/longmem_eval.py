@@ -35,6 +35,7 @@ EVALS_DIR = Path(__file__).resolve().parent.parent
 if str(EVALS_DIR) not in sys.path:
     sys.path.insert(0, str(EVALS_DIR))
 
+from main_eval import dream_source_chunk_ids
 from mirix_memory_system import MirixMemorySystem
 from task_agent import TaskAgent
 
@@ -345,13 +346,26 @@ def main() -> None:
             dream_key = f"dream_{after_idx}"
             if dream_key in sample_result["responses"]:
                 return
+            # Same request as evals/main_eval.py. The server resolves the zero-based
+            # ids of this batch's chunks to the semantic memories they wrote and
+            # looks for duplicate anchors among those; a request that names no
+            # chunks has an empty delta and merges nothing in the graph. The dream
+            # after the last chunk also covers the anchors no earlier dream examined.
+            # Chunk ids count a user's /memory/add calls, so the sample's user must
+            # be new to the store, as in any clean run.
+            source_chunk_ids = dream_source_chunk_ids(after_idx, dream_every)
+            final_full_graph = after_idx == len(chunks)
             d_start = time.perf_counter()
             try:
                 r = httpx.post(
                     f"{server_base}/memory/auto_dream",
                     params={"user_id": sample_id},
                     headers=server_headers,
-                    json={"mode": os.environ.get("MIRIX_DREAM_MODE", "experience")},
+                    json={
+                        "mode": os.environ.get("MIRIX_DREAM_MODE", "experience"),
+                        "source_chunk_ids": source_chunk_ids,
+                        "final_full_graph": final_full_graph,
+                    },
                     timeout=6000,
                 )
                 payload = r.json()
@@ -363,6 +377,8 @@ def main() -> None:
             sample_result["responses"][dream_key] = {
                 "type": "auto_dream",
                 "chunk_index": after_idx,
+                "source_chunk_ids": source_chunk_ids,
+                "final_full_graph": final_full_graph,
                 "question_index": None,
                 "response": payload,
                 "elapsed_seconds": d_elapsed,
