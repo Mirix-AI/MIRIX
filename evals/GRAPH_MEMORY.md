@@ -94,6 +94,10 @@ lists its prerequisites and options at the top.
 | track | command |
 |---|---|
 | LongMemEval-S | `LIMIT=5 ./mab/run_mab_longmem_eval.sh` (300 questions; it also snapshots the store with `memory_snapshot.py`) |
-| SHDocQA | `python mab/longmem_eval.py --limit 1 --max-chunks 0 --run-llm --source ruler_qa1_197K --output_path shdoc --mirix_config_path ./configs/mab.yaml` |
-| MHDocQA | `python mab/longmem_eval.py --limit 1 --max-chunks 0 --run-llm --source ruler_qa2_421K --output_path mhdoc --mirix_config_path ./configs/mab.yaml` |
-| DetectiveQA | `python mab/lru_eval.py --limit 10 --max-chunks 0 --run-llm --source detective_qa --output_path detective --mirix_config_path ./configs/mab.yaml` |
+| SHDocQA | `python mab/longmem_eval.py --limit 1 --run-llm --source ruler_qa1_197K --output_path shdoc --mirix_config_path ./configs/mab.yaml` |
+| MHDocQA | `python mab/longmem_eval.py --limit 1 --run-llm --source ruler_qa2_421K --output_path mhdoc --mirix_config_path ./configs/mab.yaml` |
+| DetectiveQA | `python mab/lru_eval.py --limit 10 --run-llm --source detective_qa --output_path detective --mirix_config_path ./configs/mab.yaml` |
+
+`--max-chunks N` limits the chunks ingested per sample and is meant for smoke tests; leave it
+out for a full run. `--max-chunks 0` ingests nothing, so the questions are then answered from
+whatever the sample's user already has in the store.

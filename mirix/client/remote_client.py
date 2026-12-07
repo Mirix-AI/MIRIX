@@ -1991,12 +1991,23 @@ class MirixClient(AbstractClient):
         headers: Optional[Dict[str, str]] = None,
         *,
         wait: bool = True,
+        graph_only: Optional[bool] = None,
+        source_chunk_ids: Optional[List[int]] = None,
+        semantic_memory_ids: Optional[List[str]] = None,
+        final_full_graph: bool = False,
     ) -> Dict[str, Any]:
         """
         Run the auto-dream self-reflection pipeline for a user.
 
         Consolidates memories by removing redundancies and resolving conflicts
         across the specified memory types.
+
+        With graph memory on (``MIRIX_ENABLE_GRAPH_MEMORY=true``) the server
+        refines the graph only, and it looks for duplicate anchors among the
+        semantic memories the call names. Pass ``source_chunk_ids`` or
+        ``semantic_memory_ids`` for the memories written since the last call,
+        or ``final_full_graph=True`` to also cover the anchors no earlier call
+        has examined. A call that names none of them merges nothing in the graph.
 
         Args:
             user_id: End-user whose memories to consolidate
@@ -2012,10 +2023,21 @@ class MirixClient(AbstractClient):
             wait: Keyword-only. True (default) runs the recorded learning run
                 synchronously (any mode); False returns at once with its id in
                 ``run_ids`` (poll :meth:`get_learning_run`).
+            graph_only: Keyword-only. True refines the graph and leaves the
+                stored memories untouched; False runs the memory-merge pass.
+                Default (None): the server decides, graph only when graph
+                memory is on.
+            source_chunk_ids: Keyword-only. ``source_meta.chunk_id`` values of
+                the ``add`` calls this run covers; the server resolves them to
+                the semantic memories those calls wrote.
+            semantic_memory_ids: Keyword-only. Ids of the semantic memories
+                this run covers; takes precedence over ``source_chunk_ids``.
+            final_full_graph: Keyword-only. True also examines the anchors that
+                no earlier run has examined (use it after the last ``add``).
 
         Returns:
             AutoDreamResponse dict with stats on removed/merged/resolved items
-            (and ``run_ids`` for procedural mode)
+            (and ``run_ids`` for procedural mode, ``graph_stats`` for a graph run)
         """
         await self._ensure_user_exists(user_id, headers=headers)
 
@@ -2028,6 +2050,14 @@ class MirixClient(AbstractClient):
             body["last_n_sessions"] = last_n_sessions
         if not wait:
             body["wait"] = False
+        if graph_only is not None:
+            body["graph_only"] = graph_only
+        if source_chunk_ids is not None:
+            body["source_chunk_ids"] = list(source_chunk_ids)
+        if semantic_memory_ids is not None:
+            body["semantic_memory_ids"] = list(semantic_memory_ids)
+        if final_full_graph:
+            body["final_full_graph"] = True
 
         return await self._request(
             "POST",

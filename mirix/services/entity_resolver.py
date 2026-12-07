@@ -22,7 +22,7 @@ import json
 from typing import List
 
 from mirix.log import get_logger
-from mirix.services._graph_common import embed_batch
+from mirix.services._graph_common import embed_batch, llm_model_from_agent
 from mirix.services.lightrag_extractor import ExtractedEntity, call_openai_chat
 from mirix.settings import settings
 
@@ -72,9 +72,12 @@ async def canonicalize_entities(
     if not cand:
         return {}
     payload = [{"new": nm, "candidates": cs} for nm, cs in cand.items()]
+    # The agent's model, as for frame extraction, so a deployment on another
+    # backbone resolves entities with the model it runs on.
+    model = llm_model_from_agent(agent_state, default="gpt-4.1-mini")
     try:
         raw = await call_openai_chat(
-            RESOLVE_PROMPT, json.dumps(payload, ensure_ascii=False), "gpt-4.1-mini", temperature=0.0)
+            RESOLVE_PROMPT, json.dumps(payload, ensure_ascii=False), model, temperature=0.0)
         blob = raw if raw.strip().startswith("{") else raw[raw.find("{"): raw.rfind("}") + 1]
         mapping = json.loads(blob)
     except Exception as e:  # noqa: BLE001

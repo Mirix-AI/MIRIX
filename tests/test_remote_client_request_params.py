@@ -135,6 +135,57 @@ async def test_auto_dream_sends_meta_agent_and_last_n_sessions(monkeypatch):
     ]
 
 
+@pytest.mark.asyncio
+async def test_auto_dream_sends_graph_delta_only_when_given(monkeypatch):
+    client = MirixClient(api_key="test-key", base_url="http://test")
+    calls = []
+
+    async def fake_ensure_user_exists(user_id=None, headers=None):
+        return None
+
+    async def fake_request(method, endpoint, json=None, params=None, headers=None):
+        calls.append({"endpoint": endpoint, "json": json, "params": params})
+        return {"ok": True}
+
+    monkeypatch.setattr(client, "_ensure_user_exists", fake_ensure_user_exists)
+    monkeypatch.setattr(client, "_request", fake_request)
+
+    try:
+        await client.auto_dream(user_id="user-1")
+        await client.auto_dream(
+            user_id="user-1",
+            graph_only=True,
+            source_chunk_ids=(5, 6, 7),
+            final_full_graph=True,
+        )
+        await client.auto_dream(
+            user_id="user-1",
+            graph_only=False,
+            semantic_memory_ids=["sem-1", "sem-2"],
+        )
+    finally:
+        await client.close()
+
+    assert [call["json"] for call in calls] == [
+        {"mode": "experience", "dry_run": False},
+        {
+            "mode": "experience",
+            "dry_run": False,
+            "graph_only": True,
+            "source_chunk_ids": [5, 6, 7],
+            "final_full_graph": True,
+        },
+        {
+            "mode": "experience",
+            "dry_run": False,
+            "graph_only": False,
+            "semantic_memory_ids": ["sem-1", "sem-2"],
+        },
+    ]
+    assert {call["endpoint"] for call in calls} == {"/memory/auto_dream"}
+    assert all(call["params"] == {"user_id": "user-1"} for call in calls)
+
+
 def _search_client(monkeypatch):
     """A MirixClient whose _request records params instead of hitting HTTP."""
     client = MirixClient(api_key="test-key", base_url="http://test")

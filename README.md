@@ -37,91 +37,99 @@ docker compose up -d --pull always
 
 **Step 2: Create an API key in the dashboard (http://localhost:5173) and set as the environmental variable `MIRIX_API_KEY`.**
 
-**Step 3: Client (Python, `mirix-client`, https://pypi.org/project/mirix-client/):**
+**Step 3: Client (Python). Install it from your clone of this repository:**
 ```
-pip install mirix-client
+pip install -e .
 ```
 
 Now you are ready to go! See the example below:
 ```python
+import asyncio
+
 from mirix import MirixClient
 
-client = MirixClient(
-    api_key="your-api-key",
-    base_url="http://localhost:8531",
-)
 
-client.initialize_meta_agent(
-    config={
-        "llm_config": {
-            "model": "gemini-3.6-flash",
-            "model_endpoint_type": "google_ai",
-            "api_key": "your-api-key-here",
-            "model_endpoint": "https://generativelanguage.googleapis.com",
-            "context_window": 1_000_000,
-        },
-        "embedding_config": {
-            "embedding_model": "gemini-embedding-001",
-            "embedding_endpoint_type": "google_ai",
-            "api_key": "your-api-key-here",
-            "embedding_endpoint": "https://generativelanguage.googleapis.com",
-            "embedding_dim": 768,
-        },
-        "meta_agent_config": {
-            "agents": [
-                {
-                    "core_memory_agent": {
-                        "blocks": [
-                            {"label": "human", "value": ""},
-                            {"label": "persona", "value": "I am a helpful assistant."},
-                        ]
-                    }
-                },
-                "resource_memory_agent",
-                "semantic_memory_agent",
-                "episodic_memory_agent",
-                "procedural_memory_agent",
-                "knowledge_vault_memory_agent",
-            ],
-        },
-    }
-)
+# Every client call is a coroutine, so the calls run inside one.
+async def main():
+    client = await MirixClient.create(
+        api_key="your-api-key",
+        base_url="http://localhost:8531",
+    )
 
-client.add(
-    user_id="demo-user",
-    messages=[
-        {"role": "user", "content": [{"type": "text", "text": "The moon now has a president."}]},
-        {"role": "assistant", "content": [{"type": "text", "text": "Noted."}]},
-    ],
-    session_id="sess-demo-001",
-)
+    await client.initialize_meta_agent(
+        config={
+            "llm_config": {
+                "model": "gemini-3.6-flash",
+                "model_endpoint_type": "google_ai",
+                "api_key": "your-api-key-here",
+                "model_endpoint": "https://generativelanguage.googleapis.com",
+                "context_window": 1_000_000,
+            },
+            "embedding_config": {
+                "embedding_model": "gemini-embedding-001",
+                "embedding_endpoint_type": "google_ai",
+                "api_key": "your-api-key-here",
+                "embedding_endpoint": "https://generativelanguage.googleapis.com",
+                "embedding_dim": 768,
+            },
+            "meta_agent_config": {
+                "agents": [
+                    {
+                        "core_memory_agent": {
+                            "blocks": [
+                                {"label": "human", "value": ""},
+                                {"label": "persona", "value": "I am a helpful assistant."},
+                            ]
+                        }
+                    },
+                    "resource_memory_agent",
+                    "semantic_memory_agent",
+                    "episodic_memory_agent",
+                    "procedural_memory_agent",
+                    "knowledge_vault_memory_agent",
+                ],
+            },
+        }
+    )
 
-# Include tool activity when you want skills learned from the WORK PROCESS:
-# tool errors, retries, and the fix that finally worked are the distiller's
-# strongest signals. Pass tool results as role="tool" turns and/or a
-# "tool_calls" list on assistant messages (OpenAI shape) — both are preserved
-# in the session conversation store.
-client.add(
-    user_id="demo-user",
-    messages=[
-        {"role": "user", "content": [{"type": "text", "text": "Deploy the service."}]},
-        {"role": "assistant", "content": "", "tool_calls": [
-            {"function": {"name": "kubectl_apply", "arguments": "{\"file\": \"deploy.yaml\"}"}}
-        ]},
-        {"role": "tool", "name": "kubectl_apply", "content": "error: forbidden (missing RBAC)"},
-        {"role": "assistant", "content": [{"type": "text", "text": "Fixed the RBAC role and redeployed successfully."}]},
-    ],
-    session_id="sess-demo-001",
-)
+    await client.add(
+        user_id="demo-user",
+        messages=[
+            {"role": "user", "content": [{"type": "text", "text": "The moon now has a president."}]},
+            {"role": "assistant", "content": [{"type": "text", "text": "Noted."}]},
+        ],
+        session_id="sess-demo-001",
+    )
 
-memories = client.retrieve_with_conversation(
-    user_id="demo-user",
-    messages=[
-        {"role": "user", "content": [{"type": "text", "text": "What did we discuss on MirixDB in last 4 days?"}]},
-    ],
-    limit=5,
-)
-print(memories)
+    # Include tool activity when you want skills learned from the WORK PROCESS:
+    # tool errors, retries, and the fix that finally worked are the distiller's
+    # strongest signals. Pass tool results as role="tool" turns and/or a
+    # "tool_calls" list on assistant messages (OpenAI shape) — both are preserved
+    # in the session conversation store.
+    await client.add(
+        user_id="demo-user",
+        messages=[
+            {"role": "user", "content": [{"type": "text", "text": "Deploy the service."}]},
+            {"role": "assistant", "content": "", "tool_calls": [
+                {"function": {"name": "kubectl_apply", "arguments": "{\"file\": \"deploy.yaml\"}"}}
+            ]},
+            {"role": "tool", "name": "kubectl_apply", "content": "error: forbidden (missing RBAC)"},
+            {"role": "assistant", "content": [{"type": "text", "text": "Fixed the RBAC role and redeployed successfully."}]},
+        ],
+        session_id="sess-demo-001",
+    )
+
+    memories = await client.retrieve_with_conversation(
+        user_id="demo-user",
+        messages=[
+            {"role": "user", "content": [{"type": "text", "text": "What did we discuss on MirixDB in last 4 days?"}]},
+        ],
+        limit=5,
+    )
+    print(memories)
+
+
+asyncio.run(main())
 ```
 For more API examples, see `samples/run_client.py`.
 
@@ -154,9 +162,9 @@ Supported `mode` values:
 
 Use `dry_run: true` to fetch counts and inspect what would be processed without applying updates. The optional `model` field can override the auto-dream agent model for that request. For procedural mode, pass the target `meta_agent_id` and optionally `last_n_sessions` to distill recent session experiences.
 
-Python client example:
+Python client example (inside a coroutine, with the client from above):
 ```python
-result = client.auto_dream(
+result = await client.auto_dream(
     user_id="demo-user",
     mode="procedural",
     meta_agent_id=meta_agent.id,
@@ -176,7 +184,7 @@ Graph memory is off by default. To turn it on:
 2. Install the Neo4j driver. It is in `requirements.txt`; after `pip install -e .`, run `pip install "neo4j>=5.20,<6"`.
 3. Set `MIRIX_ENABLE_GRAPH_MEMORY=true` and `MIRIX_NEO4J_PASSWORD` to the password your Neo4j uses. `MIRIX_NEO4J_URI` and `MIRIX_NEO4J_USER` default to `bolt://localhost:7687` and `neo4j`.
 
-With graph memory on, `POST /memory/auto_dream` refines the graph only unless the request sets `graph_only` to `false`. Evaluation settings and commands are in [evals/GRAPH_MEMORY.md](evals/GRAPH_MEMORY.md).
+With graph memory on, `POST /memory/auto_dream` refines the graph only unless the request sets `graph_only` to `false`. It looks for duplicate anchors among the memories the request names with `source_chunk_ids` or `semantic_memory_ids`, and with `final_full_graph: true` also among the anchors no earlier request examined; a request that names none of them merges nothing. `MirixClient.auto_dream` takes the same arguments. Evaluation settings and commands are in [evals/GRAPH_MEMORY.md](evals/GRAPH_MEMORY.md).
 
 ### Upgrading an Existing Database
 
