@@ -459,7 +459,7 @@ class BlockManager:
 
     @enforce_types
     async def get_block_by_id(self, block_id: str, user: Optional[PydanticUser] = None) -> Optional[PydanticBlock]:
-        """Retrieve a block by its ID (with cache - Redis or IPS Cache)."""
+        """Retrieve a block by its ID (with cache - Redis or a custom cache provider)."""
         cache_provider = None
         try:
             from mirix.database.cache_provider import get_cache_provider

@@ -219,7 +219,7 @@ class RawMemoryManager:
         Raises:
             NoResultFound: If the record doesn't exist, scope doesn't match, or user doesn't match
         """
-        # Try cache first (cache provider: Redis or IPS Cache)
+        # Try cache first (cache provider: Redis or a custom cache provider)
         cache_provider = None
         try:
             from mirix.database.cache_provider import get_cache_provider

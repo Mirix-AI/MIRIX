@@ -89,7 +89,7 @@ Run the cleanup script:
 Mirix Python Cache Cleanup
 ========================================
 
-Project root: /Users/username/MIRIX_Intuit
+Project root: /Users/username/MIRIX
 
 Cleaning __pycache__ directories...
 ✓ Removed 454 __pycache__ directories

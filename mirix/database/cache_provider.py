@@ -51,7 +51,7 @@ def register_cache_provider(name: str, provider: Any) -> None:
     becomes the active one.
 
     Args:
-        name: Provider identifier (e.g., "redis", "ips_cache").
+        name: Provider identifier (e.g., "redis", "my_cache").
         provider: Provider instance implementing the cache interface.
     """
     global _cache_providers, _active_provider_name

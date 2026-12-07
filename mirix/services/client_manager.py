@@ -644,7 +644,7 @@ class ClientManager:
 
     @enforce_types
     async def get_client_by_id(self, client_id: str) -> PydanticClient:
-        """Fetch a client by ID (with cache - Redis or IPS Cache)."""
+        """Fetch a client by ID (with cache - Redis or a custom cache provider)."""
         from mirix.log import get_logger
 
         logger = get_logger(__name__)

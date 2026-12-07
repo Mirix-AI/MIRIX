@@ -298,7 +298,7 @@ __version__ = "X.Y.Z"
 #### "Package directory not found"
 Make sure you're running from the project root:
 ```bash
-cd /Users/jliao2/src/MIRIX_Intuit
+cd /path/to/MIRIX
 python scripts/setup_client.py bdist_wheel
 ```
 
