@@ -476,7 +476,7 @@ class UserManager:
 
     @enforce_types
     async def get_user_by_id(self, user_id: str) -> PydanticUser:
-        """Fetch a user by ID (with cache - Redis or IPS Cache)."""
+        """Fetch a user by ID (with cache - Redis or a custom cache provider)."""
         from mirix.log import get_logger
 
         logger = get_logger(__name__)

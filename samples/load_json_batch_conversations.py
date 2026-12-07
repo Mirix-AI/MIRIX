@@ -13,11 +13,11 @@ Prerequisites:
 - Start the server first: python scripts/start_server.py --reload
 
 Usage:
-    python load_sales_samples.py <json_file> [options]
+    python load_json_batch_conversations.py <json_file> [options]
 
 Examples:
-    python load_sales_samples.py /path/to/sample_input.json
-    python load_sales_samples.py data.json --batch-size 20 --delay 0.5
+    python load_json_batch_conversations.py /path/to/sample_input.json
+    python load_json_batch_conversations.py data.json --batch-size 20 --delay 0.5
 """
 
 import argparse

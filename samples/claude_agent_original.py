@@ -1,6 +1,8 @@
 #!/usr/bin/env python3
 """
-Claude Code Agent with all standard tools plus n8n-mcp server
+Claude Agent SDK agent with the standard Claude Code tools, without Mirix.
+
+Baseline for claude_agent.py, which adds Mirix memory to the same agent.
 """
 
 import asyncio
@@ -14,9 +16,9 @@ load_dotenv()
 
 
 async def create_comprehensive_agent():
-    """Create a Claude Code agent with all tools plus n8n-mcp server"""
+    """Create a Claude Code agent with all standard tools"""
 
-    # Configure agent with all standard Claude Code tools plus MCP servers
+    # Configure agent with all standard Claude Code tools
     options = ClaudeAgentOptions(
         # Include all standard Claude Code tools
         allowed_tools=[

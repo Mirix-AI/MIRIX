@@ -28,7 +28,7 @@ usage() {
     echo ""
     echo "Examples:"
     echo "  $0 -v 1.0.0"
-    echo "  $0 -v 2.0.0 -c jl-ecms-client -s jl-ecms-server"
+    echo "  $0 -v 2.0.0 -c my-mirix-client -s my-mirix-server"
     echo "  $0 --version 0.6.6 --client-name custom-client --server-name custom-server"
     exit 0
 }

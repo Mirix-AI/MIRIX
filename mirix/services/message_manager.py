@@ -31,7 +31,7 @@ class MessageManager:
     async def get_message_by_id(
         self, message_id: str, actor: PydanticClient, use_cache: bool = True
     ) -> Optional[PydanticMessage]:
-        """Fetch a message by ID (with cache - Redis or IPS Cache)."""
+        """Fetch a message by ID (with cache - Redis or a custom cache provider)."""
         from mirix.log import get_logger
 
         logger = get_logger(__name__)

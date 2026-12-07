@@ -15,9 +15,8 @@ load_dotenv()
 
 # Configuration
 # OPENAI_API_KEY = 'sk-xxx'  # Replace with your actual OpenAI API key
-# MEM0_API_KEY = 'your-mem0-key'  # Replace with your actual Mem0 API key
 
-# Initialize LangChain and Mem0
+# Initialize LangChain and Mirix
 llm = ChatOpenAI(model="gpt-4o-mini")
 API_KEY = os.getenv("AZURE_OPENAI_API_KEY")
 
@@ -70,7 +69,7 @@ graph.add_edge("chatbot", "chatbot")
 compiled_graph = graph.compile()
 
 
-def run_conversation(user_input: str, mem0_user_id: str):
+def run_conversation(user_input: str, demo_user_id: str):
     user = mirix_agent.create_user(user_name="alice")
 
     config = {"configurable": {"thread_id": user.id}}
@@ -85,10 +84,10 @@ def run_conversation(user_input: str, mem0_user_id: str):
 
 if __name__ == "__main__":
     print("Welcome to Customer Support! How can I assist you today?")
-    mem0_user_id = "alice"  # You can generate or retrieve this based on your user management system
+    demo_user_id = "alice"  # You can generate or retrieve this based on your user management system
     while True:
         user_input = input("You: ")
         if user_input.lower() in ["quit", "exit", "bye"]:
             print("Customer Support: Thank you for contacting us. Have a great day!")
             break
-        run_conversation(user_input, mem0_user_id)
+        run_conversation(user_input, demo_user_id)

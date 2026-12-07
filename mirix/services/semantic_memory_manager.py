@@ -451,7 +451,7 @@ class SemanticMemoryManager:
     async def get_semantic_item_by_id(
         self, semantic_memory_id: str, user: PydanticUser, timezone_str: str
     ) -> Optional[PydanticSemanticMemoryItem]:
-        """Fetch a semantic memory item by ID (with cache - Redis or IPS Cache)."""
+        """Fetch a semantic memory item by ID (with cache - Redis or a custom cache provider)."""
         cache_provider = None
         try:
             from mirix.database.cache_provider import get_cache_provider

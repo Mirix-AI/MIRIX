@@ -1,6 +1,8 @@
 #!/usr/bin/env python3
 """
-Claude Code Agent with all standard tools plus n8n-mcp server
+Claude Agent SDK agent with the standard Claude Code tools and Mirix memory.
+
+claude_agent_original.py is the same agent without Mirix.
 """
 
 import asyncio
