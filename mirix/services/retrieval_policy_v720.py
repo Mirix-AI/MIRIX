@@ -19,6 +19,8 @@ import math
 import re
 from typing import Iterable, Sequence, TypeVar
 
+from mirix.services.unicode_search import has_unicode_letters, literal_span, normalized_text, word_tokens
+
 
 _TOKEN_RE = re.compile(r"[a-z0-9]+")
 _STOP = {
@@ -33,7 +35,8 @@ _STOP = {
 def content_tokens(text: str) -> set[str]:
     """Lower-cased content tokens used by the bounded lexical boosts."""
 
-    return {t for t in _TOKEN_RE.findall((text or "").lower()) if t not in _STOP}
+    tokens = word_tokens(text) if has_unicode_letters(text) else _TOKEN_RE.findall((text or "").lower())
+    return {t for t in tokens if t not in _STOP}
 
 
 def anchor_policy_score(
@@ -52,14 +55,18 @@ def anchor_policy_score(
     token overwhelm semantic similarity.
     """
 
-    q_norm = " ".join(_TOKEN_RE.findall((query or "").lower()))
-    n_norm = " ".join(_TOKEN_RE.findall((name or "").lower()))
+    if has_unicode_letters(query) or has_unicode_letters(name):
+        named = literal_span(normalized_text(query), normalized_text(name)) is not None
+    else:
+        q_norm = " ".join(_TOKEN_RE.findall((query or "").lower()))
+        n_norm = " ".join(_TOKEN_RE.findall((name or "").lower()))
+        named = bool(n_norm and n_norm in q_norm)
     q_tokens = content_tokens(query)
     n_tokens = content_tokens(name)
     overlap = len(q_tokens & n_tokens) / max(len(n_tokens), 1)
 
     score = float(cosine)
-    if n_norm and n_norm in q_norm:
+    if named:
         score += 0.10
     score += 0.065 * overlap
 

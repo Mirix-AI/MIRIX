@@ -17,6 +17,8 @@ from mirix.schemas.agent import AgentState
 from mirix.schemas.client import Client as PydanticClient
 from mirix.schemas.knowledge_vault import KnowledgeVaultItem as PydanticKnowledgeVaultItem
 from mirix.schemas.user import User as PydanticUser
+from mirix.services import han_keyword_search as han_search
+from mirix.services.unicode_search import has_han
 from mirix.services.utils import build_query, update_timezone
 from mirix.settings import settings
 from mirix.utils import enforce_types
@@ -213,6 +215,8 @@ class KnowledgeVaultManager:
         """
         from sqlalchemy import func
 
+        han_terms = han_search.query_terms(query_text) if has_han(query_text) else None
+
         # Clean and prepare the search query
         cleaned_query = self._clean_text_for_search(query_text)
         if not cleaned_query.strip():
@@ -235,7 +239,7 @@ class KnowledgeVaultManager:
                 else:
                     tsquery_parts.append(f"'{escaped_word}'")
 
-        if not tsquery_parts:
+        if not tsquery_parts and not han_terms:
             return []
 
         # Use AND logic for multiple terms to find more relevant documents
@@ -244,7 +248,7 @@ class KnowledgeVaultManager:
             tsquery_string_and = " & ".join(tsquery_parts)  # AND logic for precision
             tsquery_string_or = " | ".join(tsquery_parts)  # OR logic for recall
         else:
-            tsquery_string_and = tsquery_string_or = tsquery_parts[0]
+            tsquery_string_and = tsquery_string_or = next(iter(tsquery_parts), "")
 
         # Determine which field to search based on search_field
         if search_field == "caption":
@@ -265,10 +269,19 @@ class KnowledgeVaultManager:
                 setweight(to_tsvector('english', coalesce(secret_value, '')), 'B'),
                 to_tsquery('english', :tsquery), 32)"""
 
+        ts_config = "english"
+        if han_terms is not None:
+            if not han_terms:
+                return []
+            tsquery_string_and = han_search.tsquery(han_terms, "&")
+            tsquery_string_or = han_search.tsquery(han_terms, "|")
+            tsvector_sql, rank_sql = han_search.pg_fulltext(search_field, ('caption', 'secret_value'))
+            ts_config = "simple"
+
         # Build WHERE clauses dynamically
         where_clauses = [
             "is_deleted = false",
-            f"{tsvector_sql} @@ to_tsquery('english', :tsquery)",
+            f"{tsvector_sql} @@ to_tsquery('{ts_config}', :tsquery)",
             "user_id = :user_id",
         ]
         query_params = {
@@ -276,6 +289,8 @@ class KnowledgeVaultManager:
             "user_id": user_id,
             "limit_val": limit or 50,
         }
+        if han_terms:
+            query_params.update(han_search.pg_query_params(query_text, han_terms))
 
         # Add sensitivity filter if provided
         if sensitivity is not None:
@@ -310,21 +325,21 @@ class KnowledgeVaultManager:
             results = result.all()
 
             # If AND query returns sufficient results, use them
-            if len(results) >= min(limit or 10, 10):
+            if len(results) >= min(limit or 10, 10) or (han_terms and (results or len(han_terms) == 1)):
                 knowledge_vault = []
                 for row in results:
                     data = dict(row._mapping)
                     # Remove the rank_score field before creating the object
                     data.pop("rank_score", None)
 
-                # Parse JSON fields that are returned as strings from raw SQL
-                json_fields = ["last_modify", "embedding_config"]
-                for field in json_fields:
-                    if field in data and isinstance(data[field], str):
-                        try:
-                            data[field] = json.loads(data[field])
-                        except (json.JSONDecodeError, TypeError):
-                            pass
+                    # Parse JSON fields that are returned as strings from raw SQL
+                    json_fields = ["last_modify", "embedding_config"]
+                    for field in json_fields:
+                        if field in data and isinstance(data[field], str):
+                            try:
+                                data[field] = json.loads(data[field])
+                            except (json.JSONDecodeError, TypeError):
+                                pass
 
                     # Parse embedding fields
                     embedding_fields = ["caption_embedding"]
@@ -670,7 +685,7 @@ class KnowledgeVaultManager:
 
         redis_client = get_redis_client()
 
-        if use_cache and redis_client:
+        if use_cache and redis_client and not (search_method == "bm25" and has_han(query)):
             try:
                 if is_empty_query:
                     results = await redis_client.search_recent(
@@ -865,6 +880,13 @@ class KnowledgeVaultManager:
 
                         if not all_items:
                             return []
+
+                        if has_han(query):
+                            documents = [
+                                (getattr(item, search_field) or "") if search_field in ('caption', 'secret_value') else (item.caption or "")
+                                for item in all_items
+                            ]
+                            return [all_items[index].to_pydantic() for index in han_search.rank_documents(documents, query, limit)]
 
                         # Prepare documents for BM25
                         documents = []
@@ -1185,7 +1207,7 @@ class KnowledgeVaultManager:
 
         redis_client = get_redis_client()
 
-        if use_cache and redis_client:
+        if use_cache and redis_client and not (search_method == "bm25" and has_han(query)):
             try:
                 if not query or query == "":
                     results = await redis_client.search_recent_by_org(
@@ -1298,11 +1320,16 @@ class KnowledgeVaultManager:
                 else:
                     text_field = KnowledgeVaultItem.caption
 
-                tsquery = func.plainto_tsquery("english", query)
-                tsvector = func.to_tsvector("english", text_field)
-                rank = func.ts_rank_cd(tsvector, tsquery).label("rank")
+                if has_han(query):
+                    if not settings.mirix_pg_uri_no_default:
+                        return await han_search.sqlite_keyword_rows(session, base_query, text_field.key, query, limit)
+                    base_query = han_search.pg_keyword_order(base_query, text_field, query)
+                else:
+                    tsquery = func.plainto_tsquery("english", query)
+                    tsvector = func.to_tsvector("english", text_field)
+                    rank = func.ts_rank_cd(tsvector, tsquery).label("rank")
 
-                base_query = base_query.add_columns(rank).where(tsvector.op("@@")(tsquery)).order_by(rank.desc())
+                    base_query = base_query.add_columns(rank).where(tsvector.op("@@")(tsquery)).order_by(rank.desc())
 
             if limit:
                 base_query = base_query.limit(limit)
