@@ -74,6 +74,7 @@ RECENT_EVENTS_HEADING = "## Recent events from memory"
 SEMANTIC_HEADING = "## Relevant knowledge from memory"
 RESOURCE_HEADING = "## Relevant resources from memory"
 KNOWLEDGE_VAULT_HEADING = "## Relevant knowledge vault entries"
+RANKED_HEADING = "## Relevant memories"
 
 #: Default section order.
 RENDER_ORDER = (
@@ -349,6 +350,24 @@ def render_core(section: Any) -> str:
     return "\n".join([CORE_HEADING, *blocks])
 
 
+def render_ranked(section: Any) -> str:
+    items = _items(section)
+    if not items:
+        return ""
+    blocks = []
+    for item in items:
+        kind = _text(item.get("memory_type"))
+        timestamp = _text(item.get("timestamp"))
+        meta = " ".join(part for part in (f"[{kind}]" if kind else "", timestamp) if part)
+        text = _text(item.get("text"))
+        if not meta and not text:
+            continue
+        blocks.append(_block(f"### {meta}".rstrip(), text) if meta else text)
+    if not blocks:
+        return ""
+    return "\n".join([RANKED_HEADING, *blocks])
+
+
 _RENDERERS: Dict[str, Callable[[Any], str]] = {
     "core": render_core,
     "episodic": render_episodic,
@@ -356,6 +375,7 @@ _RENDERERS: Dict[str, Callable[[Any], str]] = {
     "procedural": render_procedural,
     "resource": render_resource,
     "knowledge_vault": render_knowledge_vault,
+    "ranked": render_ranked,
 }
 
 
@@ -397,6 +417,10 @@ def render_retrieved_memories(
     sections = []
     for memory_type in types:
         text = _RENDERERS[memory_type](memories.get(memory_type))
+        if text:
+            sections.append(text)
+    if memory_types is None and "ranked" in memories:
+        text = render_ranked(memories.get("ranked"))
         if text:
             sections.append(text)
     return "\n\n".join(sections)

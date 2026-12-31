@@ -265,6 +265,13 @@ class Settings(BaseSettings):
     llm_retry_backoff_factor: float = Field(0.5, env="MIRIX_LLM_RETRY_BACKOFF_FACTOR")  # Exponential backoff multiplier
     llm_retry_max_delay: float = Field(10.0, env="MIRIX_LLM_RETRY_MAX_DELAY")  # Max delay between retries (seconds)
 
+    # Optional retrieval settings (all False by default, preserving release behavior).
+    # Show non-secret knowledge vault values alongside captions in retrieval results.
+    retrieval_vault_values: bool = Field(False, env="MIRIX_RETRIEVAL_VAULT_VALUES")
+    # Return one RRF-ranked passage list (BM25 + embeddings) over all requested memory
+    # types using the query directly, skipping LLM topic extraction.
+    retrieval_one_rank: bool = Field(False, env="MIRIX_RETRIEVAL_ONE_RANK")
+
     # Graph memory: LightRAG-style dual-level retrieval over Neo4j.
     # When enabled, episodic/semantic candidate generation starts in Neo4j;
     # PostgreSQL only fetches or reranks IDs selected by graph traversal.
