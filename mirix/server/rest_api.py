@@ -301,7 +301,17 @@ async def lifespan(app: FastAPI):
     log_purger = start_retrieval_log_purger()
     app.state.retrieval_log_purger = log_purger
 
-    yield  # Server runs here
+    warmer = None
+    if settings.retrieval_one_rank and settings.mirix_pg_uri_no_default:
+        from mirix.services.one_rank_vectors import warm
+
+        warmer = asyncio.create_task(warm())
+    try:
+        yield  # Server runs here
+    finally:
+        if warmer is not None:
+            warmer.cancel()
+            await asyncio.gather(warmer, return_exceptions=True)
 
     # Shutdown
     await stop_retrieval_log_purger(log_purger)
@@ -3561,6 +3571,8 @@ async def retrieve_memories_by_keywords(
                 use_cache=use_cache,
             )
 
+            from mirix.services.vault_values import with_value
+
             memories["knowledge_vault"] = {
                 "total_count": await knowledge_vault_manager.get_total_number_of_items(
                     user=user
@@ -3568,7 +3580,16 @@ async def retrieve_memories_by_keywords(
                 "items": [
                     {
                         "id": item.id,
-                        "caption": item.caption,
+                        "caption": (
+                            with_value(
+                                item.caption,
+                                item.secret_value,
+                                item.entry_type,
+                                item.sensitivity,
+                            )
+                            if settings.retrieval_vault_values
+                            else item.caption
+                        ),
                         "retrieval_scores": None,
                     }
                     for item in knowledge_items
@@ -4018,6 +4039,45 @@ async def retrieve_memory_with_conversation(
             "extraction_status": EXTRACTION_STATUS_SKIPPED,
             "date_range": None,
             "memories": _empty_memories(memory_types),
+            "errors": {},
+        }
+
+    if settings.retrieval_one_rank and set(memory_types) != {"core"}:
+        # One list over all requested types, searched with the question itself:
+        # no topic extraction, no list per type. Core memory alone uses the
+        # existing path.
+        from mirix.services.one_rank import retrieve_ranked
+
+        start_date, end_date = _retrieval_date_range(
+            request.start_date, request.end_date, None, user
+        )
+        with conversation_session_scope(request.session_id):
+            ranked = await retrieve_ranked(
+                fallback_query_text(parsed),
+                user_id=user.id,
+                scopes=client.read_scopes,
+                filter_tags=filter_tags,
+                memory_types=memory_types,
+                embedding_config=agent_state.embedding_config,
+                start_date=start_date,
+                end_date=end_date,
+            )
+        return {
+            "success": True,
+            "retrieval_id": None,
+            "topics": None,
+            "procedural_query": None,
+            "temporal_expression": None,
+            "extraction_status": EXTRACTION_STATUS_SKIPPED,
+            "date_range": (
+                {
+                    "start": start_date.isoformat() if start_date else None,
+                    "end": end_date.isoformat() if end_date else None,
+                }
+                if (start_date or end_date)
+                else None
+            ),
+            "memories": {"ranked": {"total_count": len(ranked), "items": ranked}},
             "errors": {},
         }
 
